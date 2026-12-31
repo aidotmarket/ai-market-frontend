@@ -26,7 +26,7 @@ interface AnonymousAllAIResources {
   homepageFallbackGuidance: string;
   pricingRecoveryGuidance: string;
   aimDataSetupGuide: string;
-  evaluation: { button: string; notice: string; draft: string };
+  evaluation: { button: string; noPublicSample: string; notice: string; draft: string };
   listingRecovery: {
     error: string;
     timeout: string;
@@ -122,6 +122,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
     aimDataSetupGuide: 'AIM Data setup guide',
     evaluation: {
       button: "Ask about an evaluation",
+      noPublicSample: "No public sample.",
       notice: "No public sample. You can ask the seller about an evaluation.",
       draft: "I'm considering this dataset and would like to evaluate it before buying. Could you tell me what evaluation or sample you can offer, in which format, and on what terms?",
     },
@@ -223,6 +224,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
     aimDataSetupGuide: 'Guía de configuración de AIM Data',
     evaluation: {
       button: "Preguntar por una evaluación",
+      noPublicSample: "No hay una muestra pública.",
       notice: "No hay una muestra pública. Puedes preguntar al vendedor por una evaluación.",
       draft: "Me interesa este conjunto de datos y quisiera evaluarlo antes de comprarlo. ¿Qué opciones de evaluación o muestras puede ofrecerme, en qué formato y bajo qué condiciones?",
     },
@@ -324,6 +326,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
     aimDataSetupGuide: 'AIM Data 设置指南',
     evaluation: {
       button: "咨询评估事宜",
+      noPublicSample: "没有公开样本。",
       notice: "没有公开样本。你可以向卖家咨询评估事宜。",
       draft: "我对这个数据集感兴趣，想在购买前进行评估。请问您能提供哪些评估方式或样本？有哪些格式和条件？",
     },

@@ -1,5 +1,5 @@
 'use client';
-import {createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
+import {createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction} from 'react';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {anonymousAllAIResources} from '@/lib/i18n/anonymous-allai';
 import {fetchBuyerSummary, type ListingSummary} from '@/lib/api';
@@ -14,7 +14,8 @@ const Context = createContext<{
   hideSampleAvailability: boolean;
   evaluation: ReturnType<typeof anonymousAllAIResources>['evaluation'] | null;
   setPreviewMissing?: (missing: boolean) => void;
-  ask: RefObject<(() => void) | null>;
+  ask: (() => void) | null;
+  setAsk: Dispatch<SetStateAction<(() => void) | null>>;
 } | null>(null);
 
 export function useBuyerListingDisplay() {
@@ -22,28 +23,23 @@ export function useBuyerListingDisplay() {
 }
 
 export function useEvaluationQuestion(
-  field: RefObject<HTMLTextAreaElement | null>, edit: (text: string) => void, canOpenDraft = false,
+  field: RefObject<HTMLTextAreaElement | HTMLInputElement | null>, edit: (text: string) => void, editable = true,
 ) {
   const context = useBuyerListingDisplay();
-  const focusAfterEdit = useRef(false);
+  const draft = context?.evaluation?.draft;
+  const setAsk = context?.setAsk;
+  const latestEdit = useRef(edit);
+  useLayoutEffect(() => { latestEdit.current = edit; }, [edit]);
+
   useLayoutEffect(() => {
-    if (focusAfterEdit.current) field.current?.focus();
-    focusAfterEdit.current = false;
-    // The sealed form can delegate to the ordinary widget. Only the mounted
-    // editor registers, including the unsent draft in an existing conversation.
-    if (!context?.evaluation || (!field.current && !canOpenDraft)) return;
-    const {ask, evaluation} = context;
-    ask.current = () => {
-      const input = field.current;
-      if (input?.value || input?.readOnly) {
-        input.focus();
-        return;
-      }
-      focusAfterEdit.current = true;
-      edit(evaluation.draft);
-    };
-    return () => { ask.current = null; };
-  });
+    const input = field.current;
+    if (!setAsk || !draft || !editable || !input || input.readOnly || input.disabled) return;
+    setAsk(() => () => {
+      if (!input.value) latestEdit.current(draft);
+      input.focus();
+    });
+    return () => setAsk(null);
+  }, [draft, editable, field, setAsk]);
 }
 
 export default function BuyerListingDisplay({slug, initialSummary, licenseDisplay, sampleFiles, evaluationEligible, children}: {
@@ -62,14 +58,16 @@ export default function BuyerListingDisplay({slug, initialSummary, licenseDispla
   const [display, setDisplay] = useState(initial);
   const [fresh, setFresh] = useState(true);
   const [previewMissing, setPreviewMissing] = useState(false);
-  const ask = useRef<(() => void) | null>(null);
+  const [ask, setAsk] = useState<(() => void) | null>(null);
   const locale = useAllAILocale();
   const sample = display.at_a_glance?.sample_availability;
   const hideSampleAvailability = !!evaluationEligible
     && (!sample || sample.provenance === 'absent' || sample.value === 'No sample offered');
-  const evaluation = hideSampleAvailability && fresh && previewMissing
+  const offer = hideSampleAvailability && fresh && previewMissing
     && !display.sample_files?.some(file => file.state === 'available')
     ? anonymousAllAIResources(locale).evaluation : null;
+
+  const evaluation = offer && !ask ? {...offer, notice: offer.noPublicSample} : offer;
 
   useEffect(() => {
     let disposed = false;
@@ -124,7 +122,7 @@ export default function BuyerListingDisplay({slug, initialSummary, licenseDispla
     };
   }, [slug, initial]);
   return <Context.Provider value={{
-    display, hideSampleAvailability, evaluation, ask,
+    display, hideSampleAvailability, evaluation, ask, setAsk,
     setPreviewMissing: evaluationEligible ? setPreviewMissing : undefined,
   }}>{children}</Context.Provider>;
 }

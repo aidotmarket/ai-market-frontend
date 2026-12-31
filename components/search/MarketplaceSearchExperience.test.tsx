@@ -111,7 +111,7 @@ describe('MarketplaceSearchExperience', () => {
 
       mocks.searchParams = url.searchParams;
       view.rerender(<MarketplaceSearchExperience mode="search" />);
-      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'science', minPrice: 5, maxPrice: 30, dataType: 'csv' });
+      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'environmental-climate', minPrice: 5, maxPrice: 30, dataType: 'csv' });
       expect(screen.getByText('No exact matches for "climate data"')).toBeTruthy();
       expect(screen.getByRole('heading', { name: 'Other datasets in the marketplace' })).toBeTruthy();
     });
@@ -644,6 +644,26 @@ describe('MarketplaceSearchExperience', () => {
     act(() => vi.advanceTimersByTime(500));
     expect(mocks.replace).not.toHaveBeenCalled();
     expect((screen.getByRole('spinbutton', { name: 'Minimum price' }) as HTMLInputElement).value).toBe('');
+  });
+
+  it.each([
+    ['science', 'environmental-climate', 'Environmental & Climate'],
+    ['Life Sciences / Structural Biology', 'healthcare-life-sciences', 'Healthcare & Life Sciences'],
+  ])('selects the counted canonical option for %s', (legacy, slug, label) => {
+    mocks.searchParams.set('category', legacy);
+    mocks.facetQuery.data = {[slug]: 4, [legacy]: 3};
+    mocks.useSearchListings.mockReturnValue({
+      items: [], facets: null, total: 0, semanticMode: false, isLoading: false, isError: false,
+    });
+    render(<MarketplaceSearchExperience mode="browse" />);
+    const options = screen.getAllByRole('option', {name: new RegExp(label)});
+    expect(options).toHaveLength(1);
+    const option = options[0] as HTMLOptionElement;
+    expect(option.textContent).toBe(label + ' (7)');
+    expect(option.selected).toBe(true);
+    expect(option.disabled).toBe(false);
+    expect(option.value).toBe(slug);
+    expect(mocks.useSearchListings).toHaveBeenLastCalledWith(expect.objectContaining({category: slug}));
   });
 
   it('keeps a direct link to an empty category active and shows the empty state', () => {

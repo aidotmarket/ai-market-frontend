@@ -685,7 +685,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (current && current.admission === admission) current.accept({ type: 'edit-question', question: text });
     else if (!expired && initialEditable) admissionInput?.edit(resource, text);
   }
-  useEvaluationQuestion(questionField, editQuestion);
+  const readOnly = expired || heldQuestion !== undefined || (!snapshot && !initialEditable);
+  useEvaluationQuestion(questionField, editQuestion, !readOnly);
   const showWriterConflict = writerConflict && (snapshot !== null || Boolean(expired && question));
   const showStatus = !returnHold && !snapshot && heldQuestion === undefined && (!initialEditable || Boolean(initialInput));
   // Ended, or unavailable in this tab (not merely opening): the customer either copies their own text or reads on.
@@ -827,7 +828,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </div>}
       </div>}
       <textarea ref={questionField} aria-label={copy.questionLabel} autoComplete="off" rows={3} value={question}
-        readOnly={expired || heldQuestion !== undefined || (!snapshot && !initialEditable)}
+        readOnly={readOnly}
         onChange={event => editQuestion(event.target.value)}
         placeholder={copy.questionPlaceholder}
         className="w-full scroll-mt-32 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"

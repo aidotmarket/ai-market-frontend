@@ -75,6 +75,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const [question, setQuestion] = useState(initialQuestion ?? '');
   const draftRevision = useRef(0);
   const questionField = useRef<HTMLTextAreaElement>(null);
+  const replyField = useRef<HTMLInputElement>(null);
   const [sellerChoice, setSellerChoice] = useState<string | null>(null);
   const [restoredQuestion, setRestoredQuestion] = useState<string | null>(null);
   const blockedQuestions = useRef(new Set<string>());
@@ -236,7 +237,11 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     setQuestion(text);
     setSellerChoice(null);
   }
-  useEvaluationQuestion(questionField, editQuestion, !!conversation);
+  useEvaluationQuestion(
+    conversation ? replyField : questionField,
+    conversation ? setReplyText : editQuestion,
+    !conversation || (!replying && !accepted),
+  );
 
   // Poll for new messages after submission
   const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
@@ -594,6 +599,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         {replyError && <p role="alert">{replyError}</p>}
         <div className="flex gap-2">
           <input
+            ref={replyField}
             type="text"
             disabled={replying || !!accepted}
             value={replyText}

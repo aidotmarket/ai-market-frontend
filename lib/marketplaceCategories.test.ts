@@ -48,6 +48,14 @@ describe('getMarketplaceCategories', () => {
     ]);
   });
 
+  it('keeps distinct unknown filter values even when their labels match', () => {
+    const categories = getMarketplaceCategories({'future-category': 5, future_category: 2});
+    expect(categories.map(({name, value, count}) => ({name, value, count}))).toEqual([
+      {name: 'Future category', value: 'future-category', count: 5},
+      {name: 'Future category', value: 'future_category', count: 2},
+    ]);
+  });
+
   it('uses the one full static catalog when facet data is unavailable', () => {
     const categories = getMarketplaceCategories(null);
 

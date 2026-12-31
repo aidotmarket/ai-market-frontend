@@ -11,6 +11,7 @@ import { useBuyerRequestHandoff } from '@/hooks/useBuyerRequestHandoff';
 import { useMarketplaceCategoryFacets } from '@/hooks/useMarketplaceCategoryFacets';
 import { formatPrice } from '@/lib/format';
 import {
+  canonicalMarketplaceCategory,
   formatMarketplaceCategoryName,
   getMarketplaceCategories,
 } from '@/lib/marketplaceCategories';
@@ -88,7 +89,7 @@ export function MarketplaceSearchExperience({
 
   const curationV2 = catalogCurationV2Enabled();
   const q = (searchParams.get('q') || '').trim();
-  const category = searchParams.get('category') || '';
+  const category = canonicalMarketplaceCategory(searchParams.get('category') ?? '');
   const requestedFormat = searchParams.get('data_type');
   const dataType = (curationV2 ? normalizeCatalogFormat(requestedFormat) : requestedFormat) || '';
   const requestedSort = searchParams.get('sort');

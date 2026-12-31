@@ -13,7 +13,7 @@ import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
 import BuyerListingDisplay from './listings/BuyerListingDisplay';
-import { BuyerSamplePreview } from './listings/BuyerAtAGlance';
+import BuyerAtAGlance, { BuyerSamplePreview } from './listings/BuyerAtAGlance';
 import { EvaluationButton, ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import type { User } from '@/types';
 import InquiryWidget from './InquiryWidget';
@@ -142,6 +142,40 @@ it('uses the sealed question editor and its existing draft when asking about an 
   expect(conversations.createInquiry).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenCalledTimes(1);
   vi.mocked(fetch).mockClear();
+});
+
+it.each(['expired', 'unavailable'])('withdraws the evaluation invitation while %s and restores it on admission', async state => {
+  const f = qualifiedFixture();
+  const evaluation = anonymousAllAIResources('en').evaluation;
+  const button = () => screen.queryByRole('button', {name: evaluation.button});
+  const listing = (admission: ListingAdmission | null) => <BuyerListingDisplay slug="alpha" evaluationEligible>
+    {widget(admission)}
+    <BuyerAtAGlance slug="alpha" includeSample={false} />
+    <BuyerSamplePreview slug="alpha" listingId="listing-a" />
+    <EvaluationButton />
+  </BuyerListingDisplay>;
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({detail: 'Preview unavailable'}, {status: 404}));
+  const view = render(listing(state === 'expired' ? f.admission : null));
+  await screen.findByText(/^No public sample\./);
+  vi.mocked(fetch).mockClear();
+  if (state === 'expired') {
+    expect(button()).toBeTruthy();
+    edit('My unsent question');
+    f.clock.mockReturnValue('expired');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({detail: 'Preview unavailable'}, {status: 404}));
+    await act(async () => { fireEvent.focus(window); });
+    vi.mocked(fetch).mockClear();
+  }
+  expect((screen.getByRole('textbox') as HTMLTextAreaElement).readOnly).toBe(true);
+  expect(button()).toBeNull();
+  expect(screen.queryByText(evaluation.notice)).toBeNull();
+  expect(screen.getByText('No public sample.')).toBeTruthy();
+
+  view.rerender(listing(fixture().admission));
+  expect((screen.getByRole('textbox') as HTMLTextAreaElement).readOnly).toBe(false);
+  expect(screen.getByText(evaluation.notice)).toBeTruthy();
+  fireEvent.click(button()!);
+  expect(question()).toBe(evaluation.draft);
 });
 
 describe('qualified mounted Listing', () => {

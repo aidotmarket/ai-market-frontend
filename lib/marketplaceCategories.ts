@@ -105,6 +105,10 @@ function categorySlug(value: string) {
   return categorySlugs.get(normalizeCategory(value));
 }
 
+export function canonicalMarketplaceCategory(value: string) {
+  return categorySlug(value) ?? value;
+}
+
 export function formatMarketplaceCategoryName(value: string) {
   const slug = categorySlug(value);
   if (slug) return listingCategoryNames[slug];
@@ -138,10 +142,10 @@ export function getMarketplaceCategories(
   const categories = new Map<string, MarketplaceCategory>();
   for (const [raw, count] of Object.entries(facetCategories)) {
     if (!Number.isFinite(count) || count <= 0) continue;
-    const value = categorySlug(raw) ?? raw;
+    const value = canonicalMarketplaceCategory(raw);
     const name = formatMarketplaceCategoryName(value);
-    const previous = categories.get(name);
-    categories.set(name, {
+    const previous = categories.get(value);
+    categories.set(value, {
       name,
       value,
       description: categoryDescription(value, name),

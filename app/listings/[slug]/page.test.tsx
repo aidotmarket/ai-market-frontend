@@ -120,10 +120,16 @@ vi.mock('@/components/BuyButton', () => ({
 vi.mock('@/components/InquiryWidget', async () => {
   // The real links the ended or unavailable Q&A state offers when there is no text to copy.
   const {ListingDetailsLink, PublicListingLinks} = await import('@/components/ListingSellerQuestion');
+  const {useBuyerListingDisplay, useEvaluationQuestion} = await import('@/components/listings/BuyerListingDisplay');
+  function QuestionEditor() {
+    const field = React.useRef<HTMLTextAreaElement>(null);
+    useEvaluationQuestion(field, () => {});
+    return useBuyerListingDisplay()?.evaluation ? <textarea ref={field} /> : null;
+  }
   const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
   return {
     default: ({sampleHref, schemaHref, documentationHref}: {sampleHref?: string; schemaHref?: '#listing-schema' | '#listing-key-fields';
-      documentationHref?: '#technical-documentation' | '#listing-documentation'}) => <div><h3>Ask a Question</h3>
+      documentationHref?: '#technical-documentation' | '#listing-documentation'}) => <div><h3>Ask a Question</h3><QuestionEditor />
       {inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}
       {inquiry.showEmptyStateLinks && <div data-qa-empty-state-links="">
         <ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />

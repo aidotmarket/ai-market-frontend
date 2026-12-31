@@ -1061,6 +1061,37 @@ describe('InquiryWidget', () => {
     }
   });
 
+  it('drafts an evaluation in the reply and sends the edited text only on Reply', async () => {
+    mocks.auth.isAuthenticated = true;
+    mocks.createInquiry.mockResolvedValue({id: 'conversation-1', messages: [], status: 'auto_answered'});
+    mocks.replyToConversation.mockResolvedValue({success: true, message_id: 'reply-1'});
+    mocks.getConversation.mockRejectedValue(new Error('Refresh failed'));
+    fetchMock.mockResolvedValueOnce(Response.json({detail: 'Preview unavailable'}, {status: 404}));
+    render(<BuyerListingDisplay slug="weather-observations" evaluationEligible>
+      <BuyerSamplePreview slug="weather-observations" listingId="listing-123" />
+      <ListingInquiry listingId="listing-123" listingSlug="weather-observations" listingTitle="Weather" showSample />
+      <EvaluationButton />
+    </BuyerListingDisplay>);
+    const evaluation = anonymousAllAIResources('en').evaluation;
+    const button = await screen.findByRole('button', {name: evaluation.button});
+    typeQuestion('Is this current?');
+    const reply = await screen.findByPlaceholderText('Follow up...') as HTMLInputElement;
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(reply);
+    expect(reply.value).toBe(evaluation.draft);
+    const edited = 'Can I try the hourly data?';
+    fireEvent.change(reply, {target: {value: edited}});
+    button.focus();
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(reply);
+    expect(reply.value).toBe(edited);
+    expect(mocks.replyToConversation).not.toHaveBeenCalled();
+    expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', {name: 'Reply'}));
+    await screen.findByRole('alert');
+    expect(mocks.replyToConversation).toHaveBeenCalledExactlyOnceWith('conversation-1', edited, 'buyer');
+  });
+
   it('keeps authenticated submission on the existing inquiry path and shows the conversation', async () => {
     const conversation: ConversationDetail = {
       id: 'conversation-1',
