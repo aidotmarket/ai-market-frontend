@@ -16,8 +16,12 @@ export const heading = 'text-xl font-semibold text-gray-900';
 const dateFormat = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 export const formatDate = (date: string) => dateFormat.format(new Date(date));
 
+export function inertText(value: string) {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim();
+}
+
 export function plain(value: string | null | undefined, fallback: string) {
-  const clean = value?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim();
+  const clean = inertText(value ?? '');
   if (!clean) return fallback;
   const segments = new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(clean);
   let result = '';

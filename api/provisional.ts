@@ -1,60 +1,9 @@
-import { agentPagesEnabled } from '@/lib/agent-pages';
-import { isLegacyActionAuthError } from '@/lib/action-auth-error';
 import { LISTING_UUID } from '@/lib/listing-http-status';
-import { sessionCsrf } from '@/lib/session-csrf';
-import { useAuthStore } from '@/store/auth';
+import { count, date, id, invalid, list, nullable, only, record, request, revision, text } from './provisional-request';
 
-const base = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000') + '/api/v1/provisional';
+export type { Failure } from './provisional-request';
+
 const scope = 'workspace.read';
-const invalid = () => { throw new Error('Invalid response'); };
-
-function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid();
-  return value as Record<string, unknown>;
-}
-
-function text(value: unknown) {
-  if (typeof value !== 'string') return invalid();
-  return value;
-}
-
-function id(value: unknown) {
-  const result = text(value);
-  if (!LISTING_UUID.test(result)) return invalid();
-  return result;
-}
-
-function revision(value: unknown) {
-  const result = text(value);
-  if (!result || [...result].length > 128 || /[\p{White_Space}\p{Cc}]/u.test(result)) invalid();
-}
-
-function count(value: unknown) {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return invalid();
-  return value;
-}
-
-function date(value: unknown) {
-  const result = text(value);
-  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(result) ||
-      !Number.isFinite(Date.parse(result)) || new Date(result.slice(0, 10)).toISOString().slice(0, 10) !== result.slice(0, 10)) {
-    return invalid();
-  }
-  return result;
-}
-
-function nullable<T>(value: unknown, parse: (value: unknown) => T) {
-  return value === null ? null : parse(value);
-}
-
-function list<T>(value: unknown, parse: (value: unknown) => T) {
-  if (!Array.isArray(value)) return invalid();
-  return value.map(parse);
-}
-
-function only(value: unknown, expected: string) {
-  if (!Array.isArray(value) || value.length !== 1 || value[0] !== expected) invalid();
-}
 
 function review(value: unknown, claimId: string, buyerId: string) {
   const data = record(value);
@@ -131,51 +80,8 @@ function invite(value: unknown, buyerId: string) {
 }
 
 export type Attachment = ReturnType<typeof attachment>;
-export type Failure = 'unavailable' | 'sign-in' | 'rate-limited' | 'offline' | 'unknown' | 'error';
 export type Review = ReturnType<typeof review>;
 export type Invite = ReturnType<typeof invite>;
-
-async function request<T>(
-  path: string, signal: AbortSignal, parse: (value: unknown, buyerId: string) => T,
-  body?: object, ticket?: string,
-): Promise<T> {
-  const { token, user, hydrated, isLoading, isAuthenticated } = useAuthStore.getState();
-  if (!agentPagesEnabled() || !token || !user?.email_verified_at || !hydrated ||
-      isLoading || !isAuthenticated || signal.aborted) throw 'error';
-  const headers: Record<string, string> = { Authorization: 'Bearer ' + token };
-  if (ticket) headers['X-Claim-Ticket'] = ticket;
-  if (body) {
-    headers['Content-Type'] = 'application/json';
-    headers['X-CSRF-Token'] = sessionCsrf(token);
-  }
-  let response: Response;
-
-  try {
-    response = await fetch(base + path, {
-      method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body),
-      credentials: 'include', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-    });
-  } catch {
-    // Never propagate transport errors, headers or response content to the UI.
-    throw body ? 'unknown' : 'error';
-  }
-  const data = await response.json().catch(() => undefined);
-  if (signal.aborted || useAuthStore.getState().token !== token) throw 'error';
-  if (!response.ok) {
-    if (response.status === 404) throw 'unavailable';
-    if (response.status === 401) throw 'sign-in';
-    if (response.status === 429) throw 'rate-limited';
-    if (response.status === 503 && data?.detail?.code === 'provisional_unavailable') throw 'offline';
-    if (response.status === 403 && isLegacyActionAuthError({ response: { data } })) throw 'sign-in';
-    throw body ? 'unknown' : 'error';
-  }
-  try {
-    return parse(data, user.id);
-  } catch {
-    throw body ? 'unknown' : 'error';
-  }
-}
 
 const claimCode = /^[A-Za-z0-9_-]{43}$/;
 // The backend decodes and re-encodes the 64-byte signature. Only two bits
@@ -184,7 +90,7 @@ export const approvalCode = /^[A-Za-z0-9_-]{85}[AQgw]$/;
 
 export function getReview(claimId: string, ticket: string, signal: AbortSignal) {
   if (!LISTING_UUID.test(claimId) || (ticket && !claimCode.test(ticket))) throw 'unavailable';
-  return request('/claims/' + claimId, signal, (value, buyerId) => review(value, claimId, buyerId), undefined, ticket);
+  return request('/claims/' + claimId, signal, (value, buyerId) => review(value, claimId, buyerId), { ticket });
 }
 
 export function confirmReview(claimId: string, summary: Review, ticket: string, assertion: string, signal: AbortSignal) {
@@ -201,14 +107,14 @@ export function confirmReview(claimId: string, summary: Review, ticket: string, 
     count(data.control_generation);
     date(data.attached_at);
     return { id: id(data.attachment_id), until: date(data.reversible_until) };
-  }, {
+  }, { body: {
     review_digest: summary.digest,
     destination_buyer_id: summary.buyer,
     destination_organization_id: organization,
     confirm_untrusted_content: true,
     ticket: ticket || null,
     ...(ticket ? {} : { assertion }),
-  });
+  } });
 }
 
 export function reverseAttachment(attachmentId: string, signal: AbortSignal) {
@@ -219,7 +125,7 @@ export function reverseAttachment(attachmentId: string, signal: AbortSignal) {
     if (!['active', 'expired', 'revoked', 'purged'].includes(text(data.status))) invalid();
     count(data.control_generation);
     date(data.restored_expires_at);
-  }, {});
+  }, { body: {} });
 }
 
 function uniqueRows<T extends { id: string }>(items: T[]) {
@@ -243,7 +149,7 @@ export function createInvite(label: string | null, signal: AbortSignal) {
     const token = text(data.invite_token);
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) invalid();
     return { id: id(data.invite_id), token, expires: date(data.expires_at) };
-  }, { scopes: [scope], organization_id: null, label, ttl_seconds: 3600 });
+  }, { body: { scopes: [scope], organization_id: null, label, ttl_seconds: 3600 } });
 }
 
 export function revokeInvite(inviteId: string, signal: AbortSignal) {
@@ -251,5 +157,5 @@ export function revokeInvite(inviteId: string, signal: AbortSignal) {
     const data = record(value);
     if (data.invite_id !== inviteId) invalid();
     return date(data.revoked_at);
-  }, {});
+  }, { body: {} });
 }
