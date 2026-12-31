@@ -592,18 +592,118 @@ it('keeps the selection, draft and key across rotation and shows an uncertain wr
   expect(writes()[1][1].headers).toMatchObject({ Authorization: 'Bearer ' + rotated, 'X-CSRF-Token': sessionCsrf(rotated) });
 });
 
-it.each(['sign out', 'account', 'owner'])('clears the seller draft on %s', async change => {
+const nextSession = accessToken(user.id, 'session-2');
+const kept = 'We kept your unsent reply.';
+
+it.each(['pending', 'closed'])('reopens the fresh %s thread with the unsent reply after refresh', async state => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: '  Private draft\n' } });
+  const fresh = { ...message, body_sanitized: 'Fresh question' };
+  respond({ opt_in: true });
+  respond({ ...inbox, threads: [{ ...item, mediation_state: state, latest_message: fresh }] });
+  respond({ ...history, mediation_state: state, messages: [fresh] });
+  await act(() => refreshWith(nextSession));
+  await screen.findByText(kept);
+  expect(screen.getAllByText('Fresh question')).toHaveLength(2);
+  expect(screen.queryByText(message.body_sanitized)).toBeNull();
+  expect(screen.getByText('Questions are on')).toBeTruthy();
+  expect(fetch.mock.calls[2][1].signal?.aborted).toBe(true);
+  expect(fetch.mock.calls.slice(3).map(([url]) => url.split(prefix)[1])).toEqual([
+    '/relay-preference', '/threads?limit=20', '/threads/' + summary.thread_id,
+  ]);
+  for (const [, init] of fetch.mock.calls.slice(3)) {
+    expect(init.headers).toEqual({ Authorization: 'Bearer ' + nextSession });
+  }
+  if (state === 'pending') {
+    expect(screen.getByRole('textbox')).not.toBe(input);
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '  Private draft\n');
+  } else {
+    expect(screen.getByText('Your draft')).toBeTruthy();
+    expect(screen.getByText('Private draft')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Send reply' })).toBeNull();
+  }
+  expect(writes()).toHaveLength(0);
+});
+
+it.each([true, false])('checks fresh history after refresh during a send (arrived: %s)', async arrived => {
+  const answer = { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' };
+  const earlier = { ...history, messages: [message, answer, { ...message, id: summary.listing_id }] };
+  const input = await open(earlier);
+  fireEvent.change(input, { target: { value: 'Yes.' } });
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  click('Send reply');
+  respond({ opt_in: false });
+  respond(inbox);
+  const delivered = { ...answer, id: summary.principal_id };
+  respond(arrived ? { ...earlier, messages: [...earlier.messages, delivered] } : earlier);
+  await act(() => refreshWith(nextSession));
+  await screen.findByText(/couldn’t confirm/);
+  expect(await screen.findByRole('textbox')).toHaveProperty('value', 'Yes.');
+  expect(writes()[0][1].signal?.aborted).toBe(true);
+  await act(async () => finish(Response.json(receipt)));
+  expect(writes()).toHaveLength(1);
+  expect(screen.queryByText('Reply sent.')).toBeNull();
+  if (arrived) {
+    expect(screen.getByText(/Your earlier reply was delivered/)).toBeTruthy();
+    expect(button('Send reply').disabled).toBe(true);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'A new answer' } });
+  } else {
+    expect(screen.getByText(kept)).toBeTruthy();
+    expect(button('Send reply').disabled).toBe(false);
+  }
+  respond(receipt);
+  respond(inbox);
+  click('Send reply');
+  await screen.findByText('Reply sent.');
+  if (arrived) expect(payload(1).idempotency_key).not.toBe(payload(0).idempotency_key);
+  else expect(payload(1)).toEqual(payload(0));
+  respond({ opt_in: false });
+  respond(inbox);
+  await act(() => refreshWith(accessToken(user.id, 'session-3')));
+  expect(screen.queryByText('Question history')).toBeNull();
+  expect(writes()).toHaveLength(2);
+});
+
+it.each(['sign out', 'account', 'owner', 'pagehide', 'leave'])('clears the seller draft on %s', async change => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Private draft' } });
+  if (change !== 'pagehide' && change !== 'leave' && change !== 'sign out') {
+    respond({ opt_in: false });
+    respond(inbox);
+  }
+  act(() => {
+    if (change === 'sign out') useAuthStore.setState({ user: null, token: null, isAuthenticated: false });
+    if (change === 'account') useAuthStore.setState({ user: { ...user, id: summary.listing_id }, token: accessToken(summary.listing_id) });
+    if (change === 'owner') advanceAuthSessionOwner(false);
+    if (change === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+    if (change === 'leave') cleanup();
+  });
+  expect(screen.queryByText('Question history')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  respond({ opt_in: false });
+  respond(inbox);
+  await act(async () => {
+    useAuthStore.setState({ user, token: nextSession, isAuthenticated: true });
+    if (change === 'leave') render(<AgentQuestions />);
+  });
+  await screen.findByRole('button', { name: /View question/ });
+  expect(screen.queryByText(kept)).toBeNull();
+  expect(screen.queryByText('Question history')).toBeNull();
+});
+
+it.each(['bad.token.signature', accessToken('other-user')])('forgets a draft even when React batches an invalid refresh and a return', async invalid => {
   const input = await open();
   fireEvent.change(input, { target: { value: 'Private draft' } });
   respond({ opt_in: false });
   respond(inbox);
   act(() => {
-    if (change === 'sign out') useAuthStore.setState({ user: null, token: null, isAuthenticated: false });
-    if (change === 'account') useAuthStore.setState({ user: { ...user, id: summary.listing_id }, token: accessToken(summary.listing_id) });
-    if (change === 'owner') advanceAuthSessionOwner(false);
+    useAuthStore.setState({ token: invalid });
+    useAuthStore.setState({ token: nextSession });
   });
+  await screen.findByRole('button', { name: /View question/ });
   expect(screen.queryByText('Question history')).toBeNull();
-  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(5);
 });
 
 it.each(rotationCases(user.id))('discards the seller visit on a silent refresh with %s', async (_, next, newSession) => {
@@ -620,6 +720,11 @@ it.each(rotationCases(user.id))('discards the seller visit on a silent refresh w
   expect(fetch.mock.calls[2][1].signal?.aborted).toBe(true);
   if (!newSession) await expect(getPreference(signal)).rejects.toBe('error');
   expect(fetch).toHaveBeenCalledTimes(newSession ? 5 : 3);
+  respond({ opt_in: false });
+  respond(inbox);
+  await act(() => refreshWith(accessToken(user.id, 'session-3')));
+  await screen.findByRole('button', { name: /View question/ });
+  expect(screen.queryByText('Question history')).toBeNull();
 });
 
 it('rejects reads issued under an earlier token', async () => {

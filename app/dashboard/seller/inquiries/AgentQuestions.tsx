@@ -1,7 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useAuthStore } from '@/store/auth';
+import { subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { sellerQuestionsEnabled } from '@/lib/agent-pages';
 import {
   AgentSession, SignInAgain, button, card, field, formatDate, heading, inertText, plain, secondary, useSubmit,
@@ -10,7 +11,7 @@ import {
   blockAgent, closeThread, getPreference, getThread, getThreads, replyToThread, setPreference,
   type Question, type Thread,
 } from '@/api/seller-questions';
-import type { SellerFailure } from '@/api/provisional-request';
+import { agentSessionId, type SellerFailure } from '@/api/provisional-request';
 
 const path = '/dashboard/seller/inquiries';
 const failureText: Record<SellerFailure, string> = {
@@ -36,17 +37,39 @@ const sectionClass = card + ' min-w-0 text-sm leading-6 text-gray-700 [overflow-
 const warning = 'Untrusted agent content. Check it before acting.';
 const focus = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3F51B5]';
 
+type Attempt = { key: string; previous: Set<string> };
+type Reply = { userId: string; threadId: string; body: string; attempt?: Attempt };
+type Memory = RefObject<{ reply?: Reply; writing?: boolean }>;
+
 export default function AgentQuestions() {
   const seller = useAuthStore(s => s.user?.role === 'seller' && s.user.status === 'active' &&
-    s.hydrated && !s.isLoading && s.isAuthenticated && !!s.token);
+    s.hydrated && !s.isLoading && s.isAuthenticated && s.token ? s.user.id : null);
   const verified = useAuthStore(s => !!s.user?.email_verified_at);
+  // Only the seller's reply and write status can outlive a visit. Observe every
+  // credential change, including intermediate states batched by React.
+  const memory = useRef<Memory['current']>({});
+  useLayoutEffect(() => {
+    if (!seller || !verified) return;
+    const clear = () => { memory.current = {}; };
+    const stopOwner = subscribeAuthSessionOwner(clear);
+    const stopAuth = useAuthStore.subscribe(({ user, token, isAuthenticated }) => {
+      if (!isAuthenticated || user?.id !== seller || !token || !agentSessionId(token, seller)) clear();
+    });
+    window.addEventListener('pagehide', clear);
+    return () => {
+      stopOwner();
+      stopAuth();
+      window.removeEventListener('pagehide', clear);
+      clear();
+    };
+  }, [seller, verified]);
   if (!sellerQuestionsEnabled() || !seller) return null;
   if (!verified) return <section className={sectionClass}>
     <p>Questions from AI agents require a verified email address.</p>
   </section>;
   return (
     <AgentSession path={path}>
-      {signal => <Questions signal={signal} />}
+      {signal => <Questions signal={signal} userId={seller} memory={memory} />}
     </AgentSession>
   );
 }
@@ -148,23 +171,51 @@ function Confirm({ label, children, onConfirm, disabled }: {
   );
 }
 
-function Questions({ signal }: { signal: AbortSignal }) {
+function Questions({ signal, userId, memory }: { signal: AbortSignal; userId: string; memory: Memory }) {
   const preference = useRead(signal, getPreference);
   const [pages, setPages] = useState<(string | null)[]>([null]);
   const cursor = pages[pages.length - 1];
   const readInbox = useCallback((signal: AbortSignal) => getThreads(cursor, signal), [cursor]);
   const inbox = useRead(signal, readInbox);
-  const [selected, setSelected] = useState<Question>();
+  const [selection, setSelection] = useState<{ row: Question; restored?: Reply }>();
+  const selected = selection?.row;
   const [blocked, setBlocked] = useState<Set<string>>(() => new Set());
   const [notice, setNotice] = useState('');
   const [error, setError] = useState<SellerFailure>();
-  const { busy, submit } = useSubmit(signal);
+  const { busy, submit: run } = useSubmit(signal);
   const listHeading = useRef<HTMLHeadingElement>(null);
   const result = useRef<HTMLParagraphElement>(null);
 
+  useLayoutEffect(() => {
+    if (memory.current.writing) {
+      setError('unknown');
+      memory.current.writing = false;
+    }
+  }, [memory]);
+
+  useLayoutEffect(() => {
+    const reply = memory.current.reply;
+    if (!reply || selected || inbox.loading || inbox.failure || !inbox.value || signal.aborted) return;
+    const row = inbox.value.threads.find(item => item.id === reply.threadId);
+    if (row && reply.userId === userId) setSelection({ row, restored: reply });
+    else memory.current.reply = undefined;
+  }, [memory, userId, selected, inbox.loading, inbox.failure, inbox.value, signal]);
+
+  function submit(action: () => Promise<void>) {
+    return run(async () => {
+      memory.current.writing = true;
+      try {
+        await action();
+      } finally {
+        if (!signal.aborted) memory.current.writing = false;
+      }
+    });
+  }
+
   function page(next: (string | null)[]) {
     setPages(next);
-    setSelected(undefined);
+    memory.current.reply = undefined;
+    setSelection(undefined);
     setNotice('');
     setError(undefined);
     inbox.reload();
@@ -245,7 +296,12 @@ function Questions({ signal }: { signal: AbortSignal }) {
               <li key={row.id} className="rounded-lg border border-gray-200 p-3">
                 <button className={'block w-full text-left ' + focus} disabled={disabled} aria-expanded={selected?.id === row.id}
                   aria-label={`${selected?.id === row.id ? 'Hide' : 'View'} question ${index + 1} ${listingTitle(row)} ${states[row.state]}`}
-                  onClick={() => { setSelected(selected?.id === row.id ? undefined : row); setNotice(''); setError(undefined); }}>
+                  onClick={() => {
+                    memory.current.reply = undefined;
+                    setSelection(selected?.id === row.id ? undefined : { row });
+                    setNotice('');
+                    setError(undefined);
+                  }}>
                   <Summary row={row} blocked={blocked.has(row.principal)} />
                   <span className="font-semibold text-[#3F51B5]">{selected?.id === row.id ? 'Hide question' : 'View question'}</span>
                 </button>
@@ -262,7 +318,8 @@ function Questions({ signal }: { signal: AbortSignal }) {
           }}>Next</button>
         </nav>}
       </>}
-      {selected && <History key={selected.id} row={selected} latest={currentRow} blocked={blocked.has(selected.principal)}
+      {selection && <History key={selection.row.id} row={selection.row} restored={selection.restored}
+        userId={userId} memory={memory} latest={currentRow} blocked={blocked.has(selection.row.principal)}
         signal={signal} disabled={disabled} unavailable={signIn || unavailable} retryable={unauthorized}
         submit={submit} complete={complete} refresh={inbox.reload} />}
     </section>
@@ -296,15 +353,16 @@ function Message({ message }: { message: Thread['messages'][number] | NonNullabl
   );
 }
 
-function History({ row, latest, blocked, signal, disabled, unavailable, retryable, submit, complete, refresh }: {
+function History({ row, restored, userId, memory, latest, blocked, signal, disabled, unavailable, retryable, submit, complete, refresh }: {
+  restored?: Reply; userId: string; memory: Memory;
   row: Question; latest?: Question; blocked: boolean; signal: AbortSignal; disabled: boolean; unavailable: boolean;
   retryable: boolean;
   submit: ReturnType<typeof useSubmit>['submit']; complete: (message: string, blockedPrincipal?: string) => void; refresh: () => void;
 }) {
   const read = useCallback((signal: AbortSignal) => getThread(row, signal), [row]);
   const thread = useRead(signal, read);
-  const [draft, setDraft] = useState('');
-  const attempt = useRef<{ key: string; previous: Set<string> } | undefined>(undefined);
+  const [draft, setDraft] = useState(restored?.body ?? '');
+  const attempt = useRef(restored?.attempt);
   const [delivered, setDelivered] = useState(false);
   const [failure, setFailure] = useState<{ code: SellerFailure; action: keyof typeof refusal }>();
   const [tooLong, setTooLong] = useState(false);
@@ -318,6 +376,7 @@ function History({ row, latest, blocked, signal, disabled, unavailable, retryabl
   useLayoutEffect(() => { title.current?.focus(); }, []);
 
   function markDelivered() {
+    memory.current.reply = undefined;
     attempt.current = undefined;
     setFailure(undefined);
     setDelivered(true);
@@ -341,6 +400,7 @@ function History({ row, latest, blocked, signal, disabled, unavailable, retryabl
       if (action === 'reply') {
         const previous = new Set(thread.value.messages.map(message => message.id));
         attempt.current ??= { key: crypto.randomUUID(), previous };
+        memory.current.reply = { userId, threadId: row.id, body: draft, attempt: attempt.current };
         const receipt = await replyToThread(row, draft, attempt.current.key, signal);
         if (signal.aborted) return;
         if (receipt.state !== 'answered' && previous.has(receipt.message)) {
@@ -383,6 +443,7 @@ function History({ row, latest, blocked, signal, disabled, unavailable, retryabl
           const exceedsLimit = [...event.target.value].length > 500;
           setTooLong(exceedsLimit);
           if (exceedsLimit) return;
+          memory.current.reply = event.target.value ? { userId, threadId: row.id, body: event.target.value } : undefined;
           setDraft(event.target.value);
           attempt.current = undefined;
           setDelivered(false);
@@ -397,6 +458,7 @@ function History({ row, latest, blocked, signal, disabled, unavailable, retryabl
   return (
     <div className="mt-4 space-y-3 border-t border-gray-200 pt-4">
       <h3 className="scroll-mt-24 font-semibold text-gray-900" ref={title} tabIndex={-1}>Question history</h3>
+      {restored && !delivered && draft && <p role="status" className="text-gray-600">We kept your unsent reply.</p>}
       {delivered && <p role="status">Your earlier reply was delivered. {canReply && 'Edit your draft to answer the new question.'}</p>}
       {failure && failure.code !== 'sign-in' && <p role="alert">
         {failure.code === 'invalid' ? refusal[failure.action] : failureText[failure.code]}
