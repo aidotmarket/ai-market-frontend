@@ -23,6 +23,7 @@ import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
 import { listingMetaDescription } from '@/lib/listingSeo';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
+import { fullCard, unknownField } from '@/tests/provenanceFixture';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
@@ -591,6 +592,172 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   });
   return renderToStaticMarkup(element);
 }
+
+describe('provenance on a buyer listing', () => {
+  const names = ['Overview', 'Schema & samples', 'Licence', 'Provenance & Rights'];
+  const listing = makeListing({
+    provenance_card: fullCard,
+    sample_files: [{ index: 0, key_basename: 'sample.csv', size: 12, binding: 'manifest', state: 'available', url: '/sample/0' }],
+  });
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset().mockResolvedValue([]);
+    buyButtonProps.mockClear();
+    fetchPublicListingDocuments.mockResolvedValue([documentFixture()]);
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  });
+
+  afterEach(() => {
+    cleanup();
+    history.replaceState(null, '', '/');
+    fetchPublicListingDocuments.mockReset().mockResolvedValue([]);
+    vi.mocked(headers).mockResolvedValue(new Headers());
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  async function mount(hash = '') {
+    history.replaceState(null, '', `/listings/${listing.slug}${hash}`);
+    fetchPublicListing.mockResolvedValueOnce(listing);
+    fetchListingVersions.mockResolvedValueOnce([]);
+    render(await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) }));
+  }
+
+  function expectSelected(name: string) {
+    const tab = screen.getByRole('tab', { name, selected: true });
+    const panel = screen.getByRole('tabpanel', { name });
+    expect(screen.getAllByRole('tabpanel')).toHaveLength(1);
+    expect(tab.getAttribute('aria-controls')).toBe(panel.id);
+    expect(panel.getAttribute('aria-labelledby')).toBe(tab.id);
+    expect(screen.getAllByRole('tab').filter(item => item.tabIndex === 0)).toEqual([tab]);
+    expect(screen.getByRole('button', { name: 'Buy' }).closest('[role=tabpanel]')).toBeNull();
+    expect(screen.getByText('Ask a Question')).toBeTruthy();
+    expect(screen.getByText('Seller Co')).toBeTruthy();
+    expect(screen.getByText('$0.00')).toBeTruthy();
+    return tab;
+  }
+
+  it('keeps all four panels in order in the server HTML, with the original blocks and sidebar', async () => {
+    const html = await renderPage(listing);
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    expect(doc.querySelector('[role=tablist]')?.hasAttribute('hidden')).toBe(true);
+    expect(doc.querySelector('noscript style')?.textContent).toContain('display: contents');
+    const panels = [...doc.querySelectorAll<HTMLElement>('[role=tabpanel]')];
+    expect(panels.map(panel => panel.querySelector('h2')?.textContent)).toEqual(names);
+    expect(panels.every(panel => !panel.hidden)).toBe(true);
+    expect(panels[0].textContent).toContain('Visible dataset description.');
+    expect(panels[1].textContent).toContain('Schema Information');
+    expect(panels[1].textContent).toContain('sample.csv');
+    expect(panels[1].textContent).toContain('Technical guide');
+    expect(panels[2].textContent).toContain('CC-BY-4.0');
+    expect(panels[3].textContent).toContain('Enterprise Procurement Ready');
+    expect(panels[3].textContent).not.toContain('CC-BY-4.0');
+    expect(panels[3].textContent).toContain('standard');
+    expect(panels[3].querySelector('a[href$="procurement-sheet?format=pdf"]')?.getAttribute('href')).toContain(`/${listing.id}/`);
+    expect(doc.querySelector('button[aria-expanded]')?.closest('[role=tabpanel]')).toBe(panels[0]);
+    expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({ listingId: listing.id, license: 'CC-BY-4.0' }));
+    expect(extractJsonLdScripts(html)).toEqual(extractJsonLdScripts(await renderPage(makeListing())));
+  });
+
+  it('selects by click and moves focus and selection with wrapping arrows, Home and End', async () => {
+    await mount();
+    const buyButton = screen.getByRole('button', { name: 'Buy' });
+    expect(screen.getByRole('tablist', { name: 'Listing information' }).className).toContain('overflow-x-auto');
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(names);
+    expectSelected(names[0]);
+    fireEvent.click(screen.getByRole('tab', { name: names[1] }));
+    let tab = expectSelected(names[1]);
+    for (const [key, index] of [['ArrowRight', 2], ['End', 3], ['ArrowRight', 0], ['ArrowLeft', 3], ['Home', 0]] as const) {
+      fireEvent.keyDown(tab, { key });
+      tab = expectSelected(names[index]);
+      expect(document.activeElement).toBe(tab);
+    }
+    fireEvent.click(screen.getByRole('tab', { name: names[3] }));
+    fireEvent.click(screen.getByRole('link', { name: 'View the Licence tab' }));
+    expectSelected(names[2]);
+    expect(screen.getByRole('button', { name: 'Buy' })).toBe(buyButton);
+    expect(buyButtonProps).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [LISTING_DETAILS_ID, names[0]], ['listing-key-fields', names[0]], ['listing-schema', names[1]],
+    ['listing-sample-files', names[1]], ['listing-sample-preview', names[1]],
+    ['listing-documentation', names[1]], ['technical-documentation', names[1]],
+    ['listing-licence', names[2]], ['provenance-rights', names[3]],
+  ])('opens the target of #%s on load, repeated clicks and hash changes', async (id, name) => {
+    await mount(`#${id}`);
+    expectSelected(name);
+    const link = document.createElement('a');
+    link.href = `#${id}`;
+    document.body.append(link);
+    fireEvent.click(screen.getByRole('tab', { name: name === names[0] ? names[3] : names[0] }));
+    fireEvent.click(link);
+    expectSelected(name);
+    fireEvent.click(screen.getByRole('tab', { name: name === names[0] ? names[3] : names[0] }));
+    fireEvent(window, new HashChangeEvent('hashchange'));
+    expectSelected(name);
+  });
+
+  it('preserves approved display and paused purchase controls in the tabbed layout', async () => {
+    const {createHash} = await import('node:crypto');
+    const rendered_html = '<html><body>Approved listing</body></html>';
+    const html = await renderPage({ ...listing, purchasable: false, purchase_hold_reason: 'workspace_sales_paused',
+      approved_presentation: {
+        presentation_version: 'seller-listing-review-v2', rendered_html,
+        render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+      },
+    });
+    expect(html).toContain('seller has paused new sales');
+    expect(html).toContain('Provenance &amp; Rights');
+    expect(html).not.toContain('Visible dataset description.</div>');
+    expect(html).not.toContain('>Buy</button>');
+  });
+
+  it('keeps the active purchase version selected while tabs change', async () => {
+    const version = { published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100 };
+    fetchListingVersions.mockResolvedValueOnce([
+      { ...version, version_id: 'v1', version_label: 'v1', status: 'superseded' },
+      { ...version, version_id: 'v2', version_label: 'v2', status: 'active' },
+    ]);
+    fetchListingAccessWindowDays.mockResolvedValueOnce(14);
+    await mount();
+    const selector = screen.getByRole('combobox') as HTMLSelectElement;
+    expect(selector.value).toBe('v2');
+    fireEvent.change(selector, { target: { value: 'v1' } });
+    fireEvent.click(screen.getByRole('tab', { name: names[3] }));
+    expect(screen.getByRole('combobox')).toBe(selector);
+    expect(selector.value).toBe('v1');
+    expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({
+      disabledReason: 'This version has been superseded and is shown for provenance only.',
+    }));
+  });
+
+  it('keeps the correction notice and current label on the approved overview', async () => {
+    const { default: fixture } = await import('@/tests/fixtures/s1931-listing-license-display.json');
+    const html = await renderPage({ ...makeListing(fixture as Partial<ListingWithSamples>), provenance_card: fullCard });
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    expect(doc.getElementById('listing-overview')?.textContent).toContain(CORRECTION_NOTICE_BUYER);
+    expect(doc.getElementById('listing-licence')?.textContent).toContain(fixture.license_display.license_label);
+    expect(doc.querySelector('meta[name="ai-market:licence-display-provenance"]')?.getAttribute('data-correction-digest'))
+      .toBe(fixture.license_display.correction_digest);
+  });
+
+  it('passes a valid card through middleware and drops forbidden fields before forwarding', async () => {
+    vi.stubEnv('API_URL', 'https://backend.example');
+    for (const provenance_card of [fullCard, unknownField]) {
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...listing, provenance_card })));
+      const response = await middleware(new NextRequest(`https://ai.market/listings/${listing.slug}`),
+        { waitUntil: vi.fn() } as unknown as NextFetchEvent);
+      const snapshot = response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
+      expect(decodeURIComponent(snapshot)).not.toContain('private-value');
+      vi.mocked(headers).mockResolvedValue(new Headers({ [LISTING_DATA_HEADER]: snapshot }));
+      const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
+      expect(renderToStaticMarkup(page).includes('role="tablist"')).toBe(provenance_card === fullCard);
+    }
+  });
+});
 
 it('renders a quotable summary in the initial listing HTML', async () => {
   const html = await renderPage(makeListing());
@@ -1229,7 +1396,11 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
 
     expect(html).not.toContain('Version');
     expect(html).not.toContain('Download window');
+    expect(html).not.toContain('role="tablist"');
     expect(html).toMatchSnapshot();
+    for (const provenance_card of [null, unknownField, { ...fullCard, enterprise_procurement_ready: 'true' }]) {
+      expect(await renderPage(makeListing({ provenance_card }))).toBe(html);
+    }
   });
 
   it('threads known purchase facts through legacy and versioned purchase paths', async () => {
