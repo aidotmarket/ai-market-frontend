@@ -451,8 +451,9 @@ describe('OrderProblemReport', () => {
       expect(textbox().value).toBe('Old words');
       changeReport();
       fill('Something is wrong with the payment', 'Charged twice');
-      send();
-      await screen.findByText(/^We could not confirm/);
+      // Flush the reopened form's draft effect before taking the snapshot.
+      await act(async () => send());
+      screen.getByText(/^We could not confirm/);
       const newId = second.mock.calls[0][2];
       expect(newId).not.toBe(oldId);
       const stored = draft();
