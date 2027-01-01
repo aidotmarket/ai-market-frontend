@@ -1,5 +1,5 @@
 import { isAxiosError } from 'axios';
-import { api } from './client';
+import { api, type OwnedRequest } from './client';
 
 export type SellerProfile = 'claude' | 'openai';
 
@@ -41,7 +41,9 @@ interface PlaybookResponse {
   polling_recipe: string | null;
 }
 
-export async function getSellerPlaybook(profile?: SellerProfile, signal?: AbortSignal): Promise<SellerPlaybook> {
+export async function getSellerPlaybook(
+  profile?: SellerProfile, signal?: AbortSignal, isOwner: () => boolean = () => true,
+): Promise<SellerPlaybook> {
   try {
     const options = {
       params: profile ? { profile } : undefined,
@@ -49,7 +51,12 @@ export async function getSellerPlaybook(profile?: SellerProfile, signal?: AbortS
       timeout: 30_000,
       skipAuthReplay: true,
     };
-    const { data } = await api.get<PlaybookResponse>('/seller/playbook', options);
+    const initialRequest = { ...options, refreshAuthWithoutReplay: true };
+    const { data } = await api.get<PlaybookResponse>('/seller/playbook', initialRequest).catch((error: unknown) => {
+      const request = isAxiosError(error) ? error.config as OwnedRequest | undefined : undefined;
+      if (!request?._authRefreshedWithoutReplay || signal?.aborted || !isOwner()) throw error;
+      return api.get<PlaybookResponse>('/seller/playbook', options);
+    });
     if (Object.keys(data.tools ?? {}).length === 0) return { status: 'not_offered' };
 
     const skillMarkdown = data['SKILL.md'];

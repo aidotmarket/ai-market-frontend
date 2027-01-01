@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import axios, { AxiosError, type AxiosAdapter } from 'axios';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '@/api/client';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -20,6 +21,7 @@ const playbook = {
 };
 
 const session = { hydrated: true, isLoading: false, isAuthenticated: true, token: 'access-token' };
+const originalAdapter = api.defaults.adapter;
 
 beforeEach(() => {
   useAuthStore.setState(session);
@@ -27,6 +29,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  api.defaults.adapter = originalAdapter;
   useAuthStore.setState(useAuthStore.getInitialState());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -61,7 +64,7 @@ it('waits for session restoration, skips the request when signed out and loads p
   act(() => useAuthStore.setState({ isLoading: false }));
   expect(get).not.toHaveBeenCalled();
   expect(container.textContent).toContain('Sign in as a seller to copy instructions for your account.');
-  expect(screen.getByRole('link', { name: 'Sign in as a seller' }).getAttribute('href')).toBe('/login');
+  expect(screen.getByRole('link', { name: 'Sign in as a seller' }).getAttribute('href')).toBe('/login?redirect=%2Fdocs%2Fseller-ai');
   expect(screen.getByText('Review changes in your browser')).toBeTruthy();
   expect(screen.queryByText(/Copy a prompt|couldn’t load|Try again/)).toBeNull();
 
@@ -72,15 +75,42 @@ it('waits for session restoration, skips the request when signed out and loads p
   expect(screen.queryByText(/Sign in as a seller/)).toBeNull();
 });
 
-it.each([
-  [401, 'Sign in as a seller to copy instructions for your account.', 'Sign in as a seller', '/login'],
-  [403, 'These instructions are for seller accounts.', 'seller accounts', '/dashboard'],
-] as const)('shows the account guidance and browser review section for %i', async (status, message, link, href) => {
-  vi.spyOn(api, 'get').mockRejectedValueOnce({ isAxiosError: true, response: { status } });
+it.each(['success', 'failed refresh', 'second 401'])('handles an expired token with one refresh: %s', async outcome => {
+  const refresh = vi.spyOn(axios, 'post');
+  if (outcome === 'failed refresh') refresh.mockRejectedValue(new Error('Refresh failed'));
+  else refresh.mockResolvedValue({ data: { access_token: 'fresh-token' } });
+
+  const requests: string[] = [];
+  const adapter: AxiosAdapter = async config => {
+    requests.push(`${config.url} ${config.headers.Authorization}`);
+    const response = { config, headers: {}, statusText: '', status: 401, data: {} };
+    if (outcome === 'success' && config.headers.Authorization === 'Bearer fresh-token') {
+      return { ...response, status: 200, data: playbook };
+    }
+    throw new AxiosError('Unauthorized', 'ERR_BAD_REQUEST', config, undefined, response);
+  };
+  api.defaults.adapter = adapter;
+  const { container } = render(<SellerAiPage />);
+  if (outcome === 'success') {
+    await screen.findByText('Read the next question');
+    expect(screen.queryByText(/Sign in as a seller/)).toBeNull();
+  } else {
+    await screen.findByText('Sign in as a seller');
+    expect(container.textContent).toContain('Sign in as a seller to copy instructions for your account.');
+    expect(screen.queryByText(/Copy a prompt|couldn’t load/)).toBeNull();
+  }
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(requests).toEqual(outcome === 'failed refresh'
+    ? ['/seller/playbook Bearer access-token']
+    : ['/seller/playbook Bearer access-token', '/seller/playbook Bearer fresh-token']);
+});
+
+it('shows the account guidance and browser review section for 403', async () => {
+  vi.spyOn(api, 'get').mockRejectedValueOnce({ isAxiosError: true, response: { status: 403 } });
   const { container } = render(<SellerAiPage />);
   await screen.findByText('Review changes in your browser');
-  expect(container.textContent).toContain(message);
-  expect(screen.getByRole('link', { name: link }).getAttribute('href')).toBe(href);
+  expect(container.textContent).toContain('These instructions are for active seller accounts.');
+  expect(screen.getByRole('link', { name: 'seller accounts' }).getAttribute('href')).toBe('/dashboard');
   expect(screen.queryByText(/Copy a prompt|couldn’t load/)).toBeNull();
   expect(screen.queryByRole('button')).toBeNull();
 });

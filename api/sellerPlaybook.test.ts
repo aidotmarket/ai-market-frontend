@@ -30,7 +30,7 @@ describe('getSellerPlaybook', () => {
       pythonRecipe: 'import time\n',
     });
     expect(get).toHaveBeenCalledExactlyOnceWith('/seller/playbook', {
-      params: { profile: 'openai' }, signal, timeout: 30_000, skipAuthReplay: true,
+      params: { profile: 'openai' }, signal, timeout: 30_000, skipAuthReplay: true, refreshAuthWithoutReplay: true,
     });
     expect(nativeRead).not.toHaveBeenCalled();
   });
@@ -54,7 +54,7 @@ describe('getSellerPlaybook', () => {
       },
     });
     expect(get).toHaveBeenCalledWith('/seller/playbook', {
-      params: undefined, signal: undefined, timeout: 30_000, skipAuthReplay: true,
+      params: undefined, signal: undefined, timeout: 30_000, skipAuthReplay: true, refreshAuthWithoutReplay: true,
     });
     expect(nativeRead).not.toHaveBeenCalled();
   });

@@ -15,7 +15,7 @@ export default function InstructYourAiPanel({ isOwner }: { isOwner: () => boolea
 type GuideContent = { review: ReactNode; children: ReactNode };
 
 function SignInNotice() {
-  return <p><Link href="/login">Sign in as a seller</Link> to copy instructions for your account.</p>;
+  return <p><Link href="/login?redirect=%2Fdocs%2Fseller-ai">Sign in as a seller</Link> to copy instructions for your account.</p>;
 }
 
 // The public guide can stay open across sign-in, sign-out and account changes.
@@ -52,7 +52,7 @@ function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: 
     if (!isOwner()) return;
     const controller = new AbortController();
     request.current = controller;
-    getSellerPlaybook(undefined, controller.signal).then((result) => {
+    getSellerPlaybook(undefined, controller.signal, isOwner).then((result) => {
       if (controller.signal.aborted || !isOwner()) return;
       setPlaybook(result);
       setReloading(false);
@@ -87,7 +87,7 @@ function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: 
       <>
         {guide.review}
         {playbook.status === 'signed_out' ? <SignInNotice /> : (
-          <p>These instructions are for <Link href="/dashboard">seller accounts</Link>.</p>
+          <p>These instructions are for active <Link href="/dashboard">seller accounts</Link>.</p>
         )}
       </>
     );
