@@ -2,7 +2,8 @@ import axios, { type AxiosRequestConfig } from 'axios';
 import { api, type OwnedRequest } from './client';
 import { useAuthStore } from '@/store/auth';
 import { sessionCsrf } from '@/lib/session-csrf';
-import type { ProvenanceCard } from '@/lib/provenanceCard';
+import { matchesProvenanceFields, type ProvenanceCard } from '@/lib/provenanceCard';
+import draftSchema from '@/public/schemas/provenance-card-draft.v1.json';
 
 export type Target =
   | { kind: 'workspace_draft'; draft_id: string }
@@ -101,6 +102,27 @@ function writeFields(card: Draft): Draft {
     rights_attestation_status, rights_evidence_ref, seller_notes };
 }
 
+export interface AssistedDraft {
+  draft_id: string;
+  draft: Draft;
+  missing_required_fields: string[];
+  warnings: string[];
+}
+
+export async function assistProvenance(target: Target, locale: 'en' | 'zh-CN', source: string, signal: AbortSignal) {
+  const { data } = await api.post<AssistedDraft>(path + '/assist', {
+    target, locale, ...(source.trim() && { source_text: source }),
+  }, { ...singleAttempt, signal });
+  const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string');
+  if (typeof data?.draft_id !== 'string' || !data.draft_id.trim() ||
+      !matchesProvenanceFields(draftSchema, data.draft) || !strings(data.missing_required_fields) ||
+      !strings(data.warnings) || data.draft.target.kind !== target.kind ||
+      Object.entries(target).some(([key, value]) => Reflect.get(data.draft.target, key) !== value)) {
+    throw new Error('Invalid assisted draft');
+  }
+  return data;
+}
+
 export async function saveProvenanceDraft(card: Draft) {
   const { data } = await api.post<{ draft_id: string; missing_required_fields: string[] }>(
     path + '/draft', writeFields(card), singleAttempt,
@@ -136,6 +158,7 @@ export function provenanceError(error: unknown) {
   const missing = detail?.missing_required_fields ?? detail?.details?.missing_required_fields ??
     response?.data?.missing_required_fields ?? (Array.isArray(detail) ? detail.map(issue => issue?.loc?.at(-1)) : []);
   return {
+    status: response?.status,
     code: response?.status === 422 ? 'missing' : code,
     missing: Array.isArray(missing) ? missing.filter((field): field is string => typeof field === 'string') : [],
   };

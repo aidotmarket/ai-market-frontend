@@ -1,15 +1,15 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import {
-  confirmProvenance, previewProvenance, provenanceError, readProvenance, saveProvenanceDraft,
+  assistProvenance, confirmProvenance, previewProvenance, provenanceError, readProvenance, saveProvenanceDraft,
   type Completed, type Preview, type SellerState, type Target,
 } from '@/api/sellerProvenance';
 import { copy, safetyLabels, type TextKey } from './copy';
-import { buildDraft, change, completedCard, fieldName, initialAnswers, problems, type Field } from './fields';
+import { acceptSuggestions, buildDraft, change, completedCard, fieldName, initialAnswers, problems, type Field } from './fields';
 import Form, { primary, secondary, useText } from './Form';
 import CardDetails from './CardDetails';
 
@@ -53,6 +53,8 @@ function ReviewStatus({ state, zh }: { state: SellerState; zh: boolean }) {
 
 interface Props {
   target: Target;
+  listingTitle?: string;
+  legalCountry?: string;
   active?: boolean;
   onDirty?: (dirty: boolean) => void;
 }
@@ -65,7 +67,7 @@ export default function SellerProvenance(props: Props) {
   return <Loader key={JSON.stringify([owner, account, target])} {...props} zh={zh} />;
 }
 
-function Loader({ target, active = true, zh, onDirty }: Props & { zh: boolean }) {
+function Loader({ target, active = true, zh, ...props }: Props & { zh: boolean }) {
   const t = useText(zh);
   const [state, setState] = useState<SellerState | null>();
   const [failed, setFailed] = useState(false);
@@ -90,17 +92,29 @@ function Loader({ target, active = true, zh, onDirty }: Props & { zh: boolean })
   if (!state) return <p role="alert" className="text-sm text-red-800">
     {t('title')} · {t('failure')} <button type="button" className="underline" onClick={() => setRetry(n => n + 1)}>{t('retry')}</button>
   </p>;
-  return <Editor target={initialTarget} state={state} zh={zh} onDirty={onDirty} refresh={() => setRetry(n => n + 1)} />;
+  return <Editor target={initialTarget} state={state} zh={zh} {...props} refresh={() => setRetry(n => n + 1)} />;
 }
 
-function Editor({ target, state, zh, onDirty, refresh }: {
-  target: Target; state: SellerState; zh: boolean; onDirty?: Props['onDirty']; refresh: () => void;
+function missingFields(names: string[] = []) {
+  return names.map(fieldName).filter((key): key is Field => !!key);
+}
+
+function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountry }: Props & {
+  state: SellerState; zh: boolean; refresh: () => void;
 }) {
   const t = useText(zh);
   const [open, setOpen] = useState(!!state.latest_ai_draft || !!state.publication_requires_confirmation);
   const [{ answers, suggestions }, setForm] = useState(() =>
     initialAnswers(state.latest_ai_draft ?? state.latest_confirmed_card, !!state.latest_ai_draft));
   const [draftId, setDraftId] = useState(state.latest_ai_draft?.draft_id);
+  const sourceId = useId();
+  const [source, setSource] = useState('');
+  const [showAssist, setShowAssist] = useState(!draftId && !state.latest_confirmed_card);
+  const [assistError, setAssistError] = useState<TextKey>();
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [assisting, setAssisting] = useState(false);
+  const assistant = useRef<AbortController | null>(null);
+  const [edited, setEdited] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
@@ -108,6 +122,7 @@ function Editor({ target, state, zh, onDirty, refresh }: {
   const [checked, setChecked] = useState(false);
   const [error, setError] = useState<TextKey>();
   const [missing, setMissing] = useState<Field[]>([]);
+  const [draftMissing, setDraftMissing] = useState(() => missingFields(state.latest_ai_draft?.missing_required_fields));
   const [notice, setNotice] = useState<'saved' | 'confirmed'>();
   const [errors, setErrors] = useState<ReturnType<typeof problems>>({});
   const top = useRef<HTMLDivElement>(null);
@@ -136,6 +151,8 @@ function Editor({ target, state, zh, onDirty, refresh }: {
       document.removeEventListener('click', follow, true);
     };
   }, [dirty, zh, onDirty]);
+
+  useEffect(() => () => assistant.current?.abort(), []);
 
   function clearPreview() {
     setPreview(undefined);
@@ -166,7 +183,12 @@ function Editor({ target, state, zh, onDirty, refresh }: {
     for (const key of Object.keys(remaining) as Field[]) {
       if (next[key] !== answers[key]) delete remaining[key];
     }
-    setForm({ answers: next, suggestions: remaining });
+    applyChanges({ answers: next, suggestions: remaining });
+  }
+
+  function applyChanges(next: ReturnType<typeof initialAnswers>) {
+    setForm(next);
+    setEdited(true);
     setDirty(true);
     setErrors({});
     setError(undefined);
@@ -175,8 +197,47 @@ function Editor({ target, state, zh, onDirty, refresh }: {
     clearPreview();
   }
 
+  function cancelAssist() {
+    assistant.current?.abort();
+    assistant.current = null;
+    setAssisting(false);
+  }
+
+  async function prepare() {
+    if (pending.current || assistant.current) return;
+    if (edited && !window.confirm(copy.replace[zh ? 1 : 0])) return;
+    const controller = new AbortController();
+    assistant.current = controller;
+    setAssisting(true);
+    setAssistError(undefined);
+    try {
+      const result = await assistProvenance(target, zh ? 'zh-CN' : 'en', source, controller.signal);
+      if (controller.signal.aborted) return;
+      setForm(initialAnswers(result.draft, true));
+      setDraftId(result.draft_id);
+      setWarnings(result.warnings);
+      setSource('');
+      setShowAssist(false);
+      setDirty(false);
+      setEdited(false);
+      setErrors({});
+      edit();
+      setDraftMissing(missingFields(result.missing_required_fields));
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      const { status } = provenanceError(cause);
+      setAssistError(status === 404 ? 'assistUnavailable' :
+        status === 429 || (status && status >= 500) ? 'assistLater' : 'assistFailure');
+    } finally {
+      if (assistant.current === controller) {
+        assistant.current = null;
+        setAssisting(false);
+      }
+    }
+  }
+
   async function submit(action: 'save' | 'preview' | 'confirm') {
-    if (pending.current) return;
+    if (pending.current || assistant.current) return;
     const invalid = problems(answers, action === 'save');
     setErrors(invalid);
     setNotice(undefined);
@@ -193,7 +254,10 @@ function Editor({ target, state, zh, onDirty, refresh }: {
       if (action === 'save') {
         const result = await saveProvenanceDraft(buildDraft(target, answers));
         setDraftId(result.draft_id);
-        setMissing(result.missing_required_fields?.map(fieldName).filter((key): key is Field => !!key) ?? []);
+        const fields = missingFields(result.missing_required_fields);
+        setDraftMissing(fields);
+        setShowAssist(false);
+        setMissing(fields);
         setDirty(false);
         setNotice('saved');
       } else if (action === 'preview') {
@@ -211,7 +275,13 @@ function Editor({ target, state, zh, onDirty, refresh }: {
         await confirmProvenance(preview.card, preview.receipt);
         setForm(initialAnswers(preview.card, false));
         setDraftId(undefined);
+        setDraftMissing([]);
         setDirty(false);
+        setEdited(false);
+        setWarnings([]);
+        setAssistError(undefined);
+        setSource('');
+        setShowAssist(false);
         setNotice('confirmed');
         setOpen(false);
         refresh();
@@ -219,7 +289,7 @@ function Editor({ target, state, zh, onDirty, refresh }: {
     } catch (cause) {
       const failure = provenanceError(cause);
       setError(messages.find(key => key === failure.code) ?? 'failure');
-      if (failure.code === 'missing') setMissing(failure.missing.map(fieldName).filter((key): key is Field => !!key));
+      if (failure.code === 'missing') setMissing(missingFields(failure.missing));
       if (failure.code === reviewRequired || failure.code === blocked) refresh();
     } finally {
       pending.current = false;
@@ -241,12 +311,28 @@ function Editor({ target, state, zh, onDirty, refresh }: {
     </p>}
     {!error && missing.length > 0 && <p className="text-amber-900">{t('missing')}{missing.map(key => <span key={key}> · {t(key)}</span>)}</p>}
     {busy && <p role="status">{t('busy')}</p>}
-    {!open ? <button type="button" className={secondary} onClick={edit}>
+    {!preview && assistError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-red-900">{t(assistError)}</p>}
+    {warnings.length > 0 && <ul className="list-disc space-y-1 pl-5 text-amber-900 wrap-anywhere">
+      {warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+    </ul>}
+    {!preview && assistError !== 'assistUnavailable' && (showAssist ? <div className="space-y-2">
+      <label className="block font-medium" htmlFor={sourceId}>{t('sourceText')}</label>
+      <p className="text-gray-600" id={sourceId + '-help'}>{t('sourceHelp')}</p>
+      <textarea id={sourceId} aria-describedby={sourceId + '-help'} rows={3} maxLength={4000}
+        className="block w-full rounded-lg border border-gray-300 p-2.5" value={source}
+        disabled={busy || assisting} onChange={event => setSource(event.target.value)} />
+      {assisting ? <div className="flex flex-wrap items-center gap-3">
+        <p role="status">{t('preparing')}</p>
+        <button type="button" className={secondary} onClick={cancelAssist}>{t('cancel')}</button>
+      </div> : <button type="button" className={secondary} disabled={busy} onClick={prepare}>{t('prepare')}</button>}
+    </div> : <button type="button" className={secondary} disabled={busy}
+      onClick={() => setShowAssist(true)}>{t('newDraft')}</button>)}
+    {!open ? <button type="button" className={secondary} disabled={assisting} onClick={edit}>
       {t(state.latest_confirmed_card || state.review_status !== 'none' || notice === 'confirmed' ? 'edit' : 'start')}
     </button> :
-      <fieldset disabled={busy} className="min-w-0 space-y-5">
+      <fieldset disabled={busy || assisting} className="min-w-0 space-y-5">
         {preview ? <>
-          <CardDetails card={preview.card} {...{ zh, state }} preview={preview.receipt} />
+          <CardDetails card={preview.card} {...{ zh, state, listingTitle }} preview={preview.receipt} />
           <label className="flex items-start gap-3 rounded-lg border border-gray-200 p-4">
             <input type="checkbox" className="mt-1 size-5 shrink-0 accent-indigo-700" checked={checked}
               onChange={event => setChecked(event.target.checked)} />
@@ -260,7 +346,9 @@ function Editor({ target, state, zh, onDirty, refresh }: {
           </div>
         </> : <>
           {renew && <button type="button" className={primary} onClick={() => submit('preview')}>{t('renew')}</button>}
-          <Form {...{ zh, state, answers, suggestions, errors, update }} showProgress={error !== 'missing'} />
+          <Form key={draftId} {...{ zh, state, answers, suggestions, errors, update, legalCountry }}
+            acceptAll={() => applyChanges(acceptSuggestions(answers, suggestions))}
+            missingFields={draftMissing} showProgress={error !== 'missing'} />
           <div className="flex flex-wrap gap-3">
             <button type="button" className={secondary} onClick={() => submit('save')}>{t('save')}</button>
             <button type="button" className={primary} onClick={() => submit('preview')}>{t('preview')}</button>

@@ -1,4 +1,5 @@
 import { safetyKeys, type Draft, type Completed, type Target } from '@/api/sellerProvenance';
+import { SELLER_COUNTRIES } from '@/api/sellerLegalIdentityCountries';
 import { copy, type TextKey } from './copy';
 
 export const options = {
@@ -17,7 +18,11 @@ export type Field = SelectField | typeof safetyKeys[number] | 'entity_jurisdicti
   'synthetic_share_pct' | 'frontier_model_families' | 'collection_window_start' | 'collection_window_end' |
   'benchmark_exclusions' | 'rights_evidence_ref' | 'seller_notes';
 export type Answers = Partial<Record<Field, string>>;
-export const required = [...safetyKeys, 'entity_jurisdiction', 'export_attestation', 'rights_attestation_status'] as const;
+const privateAnswers = [...safetyKeys, 'entity_jurisdiction', 'export_attestation'] as const;
+export const required = [...privateAnswers, 'rights_attestation_status'] as const;
+export const isPrivateAnswer = (key: Field) => privateAnswers.some(field => field === key);
+export const countryName = (code?: string) => SELLER_COUNTRIES.find(country => country.code === code)?.name;
+
 export const optional = (Object.keys(options) as SelectField[]).filter(key => key !== 'rights_attestation_status');
 
 export function optionLabel(field: Field, value: string): TextKey {
@@ -67,6 +72,17 @@ export function initialAnswers(card: Draft | null, ai: boolean) {
   return { answers, suggestions };
 }
 
+export function acceptSuggestions(answers: Answers, suggestions: Answers) {
+  const next = { ...answers };
+  const remaining = { ...suggestions };
+  for (const field of Object.keys(remaining) as Field[]) {
+    if (isPrivateAnswer(field)) continue;
+    next[field] = remaining[field];
+    delete remaining[field];
+  }
+  return { answers: next, suggestions: remaining };
+}
+
 export function needsFamilies(answers: Answers) {
   return answers.frontier_model_mixing === 'mixed' || answers.frontier_model_mixing === 'synthetic_only';
 }
@@ -90,7 +106,7 @@ export function problems(answers: Answers, draft = false) {
   for (const field of required) {
     if (!answers[field] && (!draft || field === 'rights_attestation_status')) errors[field] = 'missing';
   }
-  if (answers.entity_jurisdiction && !/^[A-Z]{2}$/.test(answers.entity_jurisdiction)) errors.entity_jurisdiction = 'countryHelp';
+  if (answers.entity_jurisdiction && !countryName(answers.entity_jurisdiction)) errors.entity_jurisdiction = 'countryHelp';
   if (answers.human_synthetic_split === 'hybrid' && !/^(?:\d{1,2}|100)$/.test(answers.synthetic_share_pct ?? '')) {
     errors.synthetic_share_pct = 'shareError';
   }

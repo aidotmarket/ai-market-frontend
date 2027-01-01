@@ -35,9 +35,12 @@ export default function PendingProvenance({ summary, children }: { summary: Reco
   const card = readCard(summary);
   if (!card) return children;
   const terms = summary.binding_terms as Record<string, unknown> | undefined;
-  const onlyCard = terms && Object.keys(terms).length === 1 && (terms.card || terms.provenance_card);
+  const title = [summary.listing_title, terms?.listing_title, summary.title]
+    .find((value): value is string => typeof value === 'string' && !!value.trim());
+  const onlyCard = terms && (terms.card || terms.provenance_card) &&
+    Object.keys(terms).every(key => ['card', 'provenance_card', 'listing_title'].includes(key));
   return <div className="space-y-4">
-    <CardDetails card={card} zh={zh} />
+    <CardDetails card={card} zh={zh} listingTitle={title} />
     <p className="text-sm leading-6">{copy.statement[0]} <span lang="zh-Hans">{copy.statement[1]}</span></p>
     <p className="text-sm font-medium">{copy.binding[0]} <span lang="zh-Hans">{copy.binding[1]}</span></p>
     {onlyCard ? <details>

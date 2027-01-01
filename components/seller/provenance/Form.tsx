@@ -1,7 +1,8 @@
-import { useId, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
+import { SELLER_COUNTRIES } from '@/api/sellerLegalIdentityCountries';
 import { safetyKeys, type SellerState } from '@/api/sellerProvenance';
 import { copy, explanations, safetyLabels, type TextKey } from './copy';
-import { fieldName, needsFamilies, optionLabel, options, optional, required, type Answers, type Field, type SelectField } from './fields';
+import { countryName, isPrivateAnswer, needsFamilies, optionLabel, options, optional, required, type Answers, type Field, type SelectField } from './fields';
 
 export function useText(zh: boolean) {
   return (key: TextKey) => {
@@ -18,6 +19,9 @@ const help = 'text-sm leading-6 text-gray-600';
 
 interface Props {
   showProgress: boolean;
+  missingFields: Field[];
+  legalCountry?: string;
+  acceptAll: () => void;
   zh: boolean;
   answers: Answers;
   suggestions: Answers;
@@ -26,16 +30,15 @@ interface Props {
   update: (key: Field, value: string) => void;
 }
 
-export function Progress({ answers, zh, state }: Pick<Props, 'answers' | 'zh' | 'state'>) {
+export function Progress({ answers, zh, state, missingFields }: Pick<Props, 'answers' | 'zh' | 'state' | 'missingFields'>) {
   const t = useText(zh);
   const missing: Field[] = required.filter(key => !answers[key]);
-  for (const name of state.latest_ai_draft?.missing_required_fields ?? []) {
-    const field = fieldName(name);
-    if (field && !answers[field] && !missing.includes(field)) missing.push(field);
-  }
   if (answers.human_synthetic_split === 'hybrid' && !answers.synthetic_share_pct) missing.push('synthetic_share_pct');
   if (needsFamilies(answers) && !answers.frontier_model_families?.trim()) missing.push('frontier_model_families');
   if (answers.rights_attestation_status === 'documented' && !answers.rights_evidence_ref?.trim()) missing.push('rights_evidence_ref');
+  for (const field of missingFields) {
+    if (!answers[field] && !missing.includes(field)) missing.push(field);
+  }
   const more = optional.filter(key => !answers[key] || answers[key] === 'unspecified');
   const licence = state.model_weight_and_commercial_rights?.ai_rights_scope === 'unspecified';
   const fields: TextKey[] = missing.length ? missing : [...more, ...(licence ? ['aiRights' as const] : [])];
@@ -47,26 +50,32 @@ export function Progress({ answers, zh, state }: Pick<Props, 'answers' | 'zh' | 
   </p>;
 }
 
-export default function Form({ zh, answers, suggestions, errors, update, state, showProgress }: Props) {
+export default function Form({ zh, answers, suggestions, errors, update, state, showProgress, legalCountry, acceptAll, missingFields }: Props) {
   const id = useId();
   const t = useText(zh);
+  const hasSuggestions = (Object.keys(suggestions) as Field[]).some(field => !isPrivateAnswer(field));
+  const [expanded, setExpanded] = useState(hasSuggestions);
+  const optionalError = (Object.keys(errors) as Field[]).some(field => !isPrivateAnswer(field));
+  const label = (name: TextKey) => zh ? copy[name].join(' ') : copy[name][0];
+
   function hint(field: Field) {
     const value = suggestions[field];
     const error = errors[field];
+    const country = field === 'entity_jurisdiction';
+    const identity = country && !answers[field] && legalCountry !== value && countryName(legalCountry);
+    const suggestion = country ? countryName(value) :
+      value === 'confirmed_export_lawful' ? label('exportSuggestion') : value && label(optionLabel(field, value));
     return <div id={id + field + '-hint'} className="space-y-1">
-      {value && <div className="text-sm text-indigo-800">
-        <span>{t('ai')}</span>
-        {!answers[field] && <span className="block font-medium wrap-anywhere">
-          {field === 'entity_jurisdiction' ? value : t(optionLabel(field, value))}
-        </span>}
-        {field !== 'export_attestation' && !safetyKeys.some(key => key === field) &&
-          <button type="button" className="ml-2 min-h-11 underline" onClick={() => update(field, value)}>{t('accept')}</button>}
-      </div>}
+      {value && !isPrivateAnswer(field) && <span className="text-xs font-medium text-indigo-800">{t('ai')}</span>}
+      {isPrivateAnswer(field) && suggestion && <p className="text-sm text-indigo-800">
+        {t('suggests')} {suggestion}
+      </p>}
+      {identity && <p className="text-sm text-gray-600">{t('identityCountry')} {identity}</p>}
       {error && <p className="font-medium text-red-800">{t(error)}</p>}
     </div>;
   }
   function radio(field: Field, choices: TextKey[], description?: TextKey) {
-    return <fieldset key={field} className="min-w-0 border-b border-gray-200 pb-4" aria-describedby={id + field + '-hint'}>
+    return <fieldset key={field} className={field === 'export_attestation' ? 'min-w-0' : 'min-w-0 border-b border-gray-200 pb-4'} aria-describedby={id + field + '-hint'}>
       <legend className="font-medium">{t(field)}</legend>
       {description && <p className={help}>{t(description)}</p>}
       {hint(field)}
@@ -92,9 +101,10 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
       'aria-invalid': !!errors[key], 'aria-describedby': id + key + '-hint' };
   }
   function select(key: SelectField) {
-    const label = (name: TextKey) => zh ? copy[name].join(' ') : copy[name][0];
+    const proposed = key === 'rights_attestation_status' ? suggestions[key] : undefined;
+    const placeholder = proposed === 'documented' ? 'documentation' : optionLabel(key, proposed ?? 'unspecified');
     return field(key, <select {...props(key)} onChange={event => update(key, event.target.value)}>
-      <option value="">{label('unspecified')}</option>
+      <option value="" disabled={!!proposed}>{label(placeholder)}</option>
       {options[key].map(value => <option key={value} value={value}
         disabled={key === 'frontier_model_mixing' && answers.human_synthetic_split === 'human_only' && value !== 'none'}>
         {label(optionLabel(key, value))}
@@ -104,21 +114,28 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
   function input(key: Field, description?: TextKey, type = 'text') {
     return field(key, <input {...props(key)} type={type} autoComplete="off"
       inputMode={key === 'synthetic_share_pct' ? 'numeric' : undefined}
-      onChange={event => update(key, key === 'entity_jurisdiction' ? event.target.value.toUpperCase() : event.target.value)} />, description);
+      onChange={event => update(key, event.target.value)} />, description);
   }
   function area(key: Field, description: TextKey) {
     return field(key, <textarea {...props(key)} rows={3} onChange={event => update(key, event.target.value)} />, description);
   }
   return <>
-    {showProgress && <Progress {...{ answers, zh, state }} />}
+    {showProgress && <Progress {...{ answers, zh, state, missingFields }} />}
     <section className="space-y-4">
       <div><h4 className={heading}>{t('safety')}</h4><p className={help}>{t('private')}</p></div>
       {safetyKeys.map(key => radio(key, ['yes', 'no'], explanations[key]))}
-      {input('entity_jurisdiction', 'countryHelp')}
+      {field('entity_jurisdiction', <select {...props('entity_jurisdiction')}
+        onChange={event => update('entity_jurisdiction', event.target.value)}>
+        <option value="">{label('countryHelp')}</option>
+        {SELLER_COUNTRIES.map(({ code, name }) => <option key={code} value={code}>{name}</option>)}
+      </select>)}
       {radio('export_attestation', ['confirmed_export_lawful', 'domestic_only'])}
     </section>
-    <section className="space-y-5 border-t border-gray-200 pt-5">
-      <div><h4 className={heading}>{t('details')}</h4><p className={help}>{t('detailHelp')}</p></div>
+    <details open={expanded || optionalError} onToggle={event => setExpanded(event.currentTarget.open)}
+      className="space-y-5 border-t border-gray-200 pt-5">
+      <summary className={heading + ' cursor-pointer'}>{t('details')}</summary>
+      <p className={help}>{t('detailHelp')}</p>
+      {hasSuggestions && <button type="button" className={secondary} onClick={acceptAll}>{t('acceptAll')}</button>}
       <div className="space-y-3">
         <h5 className={heading}>{t('source')}</h5>
         {select('origin_kind')}
@@ -145,9 +162,10 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
       <div className="space-y-3">
         <h5 className={heading}>{t('declaration')}</h5>
         {select('rights_attestation_status')}
-        {answers.rights_attestation_status === 'documented' && input('rights_evidence_ref', 'referenceHelp')}
+        {(answers.rights_attestation_status === 'documented' || suggestions.rights_attestation_status === 'documented') &&
+          input('rights_evidence_ref', 'referenceHelp')}
         {area('seller_notes', 'notesHelp')}
       </div>
-    </section>
+    </details>
   </>;
 }

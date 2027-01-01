@@ -77,6 +77,7 @@ export default function EditListingPage() {
   const [priceError, setPriceError] = useState<string | null>(null);
 
   const account=useAuthStore(state=>state.user?.id);
+  const [legalIdentity, setLegalIdentity] = useState<{account: string | undefined; country: string}>();
   const [provenanceDirty, setProvenanceDirty] = useState(false);
   const [listingVersion, setListingVersion] = useState<string | null>(null);
   const [authorityReference,setAuthorityReference]=useState<{id:string;account:string|undefined;version:string|null}|null>(null);
@@ -318,6 +319,7 @@ export default function EditListingPage() {
     try { await refreshSellerLegalIdentity(); } catch { /* a saved identity stays usable during a Stripe outage */ }
     try {
       const identity = await getSellerLegalIdentity();
+      setLegalIdentity(identity.status === 'known' ? { account, country: identity.jurisdiction } : undefined);
       if (identity.status === 'known') return { ...rest, identity_version: identity.version };
     } catch { /* the publish response reports any identity refusal */ }
     return rest;
@@ -646,7 +648,8 @@ export default function EditListingPage() {
 
       <SellerAtAGlance listingId={id} slug={listingSlug} active={!saving} revision={summaryRevision} />
       {account && (data.status === 'published' || data.status === 'unlisted') &&
-        <SellerProvenance onDirty={setProvenanceDirty} target={version
+        <SellerProvenance onDirty={setProvenanceDirty} listingTitle={savedData?.title}
+          legalCountry={legalIdentity?.account === account ? legalIdentity?.country : undefined} target={version
           ? { kind: 'listing_version', listing_id: id, listing_version_id: version }
           : { kind: 'legacy_listing', listing_id: id }} />}
 

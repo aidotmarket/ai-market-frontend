@@ -40,8 +40,9 @@ it('shows the entire provenance request and uses the existing pending action dec
   mocks.get.mockResolvedValue({ ...action, summary });
   await review();
   for (const key of safetyKeys) expect(screen.getByText(copy[key][0])).toBeTruthy();
-  expect(screen.getByText(target.draft_id)).toBeTruthy();
-  expect(screen.getByText('ES')).toBeTruthy();
+  expect(screen.getByText(copy.draftListing[0])).toBeTruthy();
+  expect(screen.queryByText(target.draft_id)).toBeNull();
+  expect(screen.getByText('Spain')).toBeTruthy();
   expect(screen.getByText(copy.confirmed_export_lawful[0])).toBeTruthy();
   expect(screen.getByText(card.rights_evidence_ref!)).toBeTruthy();
   expect(screen.getByText(card.seller_notes!)).toBeTruthy();
@@ -50,6 +51,17 @@ it('shows the entire provenance request and uses the existing pending action dec
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
   expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'confirm', action.summary_hash);
 });
+it('uses the listing title in a provenance action without displaying version or listing IDs', async () => {
+  const version = { kind: 'listing_version', listing_id: target.draft_id, listing_version_id: '720f9390-4b54-4b0e-bb46-c60146b87c8c' };
+  const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
+    binding_terms: { card: JSON.stringify({ ...card, target: version }), listing_title: 'Road traffic' } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  await review();
+  expect(screen.getByText('Road traffic', { selector: 'dd[dir=auto]' })).toBeTruthy();
+  expect(screen.queryByText(version.listing_id)).toBeNull();
+  expect(screen.queryByText(version.listing_version_id)).toBeNull();
+});
+
 it('loads without decision controls or automatic writes', () => {
   mocks.get.mockReturnValue(new Promise(() => {})); render(<PendingActionPage />);
   expect(screen.getByRole('status').textContent).toContain('Loading'); noDecisions(); expect(mocks.decide).not.toHaveBeenCalled();

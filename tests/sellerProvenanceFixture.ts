@@ -1,4 +1,4 @@
-import type { Completed, SellerState, Preview } from '@/api/sellerProvenance';
+import { safetyKeys, type AssistedDraft, type Completed, type SellerState, type Preview } from '@/api/sellerProvenance';
 import { fullCard } from './provenanceFixture';
 
 export const target = { kind: 'workspace_draft', draft_id: '15722e17-79a5-43eb-9a9c-f57c73338413' } as const;
@@ -35,4 +35,17 @@ export const ai: SellerState = {
 export const receipt: Preview = {
   expected_card_sha256: '6'.repeat(64), preview_token: 'opaque-preview-token',
   expires_at: new Date(Date.now() + 900_000).toISOString(),
+};
+
+export const assisted: AssistedDraft = {
+  draft_id: '615df152-3f9f-45bf-91eb-46bbcd424522',
+  draft: {
+    ...card,
+    privacy_and_consent: {
+      ...card.privacy_and_consent,
+      safety_declarations: Object.fromEntries(safetyKeys.map(key => [key, null])),
+    },
+  },
+  missing_required_fields: safetyKeys.map(key => 'decl_' + key),
+  warnings: ['Check the collection dates.'],
 };

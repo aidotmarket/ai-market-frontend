@@ -3,8 +3,8 @@ import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { api } from './client';
 import { useAuthStore } from '@/store/auth';
 import { sessionCsrf } from '@/lib/session-csrf';
-import { ai, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
-import { confirmProvenance, previewProvenance, readProvenance, saveProvenanceDraft, type Target } from './sellerProvenance';
+import { ai, assisted, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
+import { assistProvenance, confirmProvenance, previewProvenance, readProvenance, saveProvenanceDraft, type Target } from './sellerProvenance';
 
 const auth = useAuthStore.getInitialState();
 afterEach(() => {
@@ -69,3 +69,21 @@ it.each([{ expected_card_sha256: 'bad' }, { preview_token: '' }, { expires_at: '
     await expect(previewProvenance(card)).rejects.toThrow('Invalid provenance preview');
   },
 );
+
+it('posts only the target, locale and optional source with an abort signal and no automatic replay', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValue({ data: assisted });
+  const signal = new AbortController().signal;
+  expect(await assistProvenance(target, 'zh-CN', '数据说明', signal)).toEqual(assisted);
+  await assistProvenance(target, 'en', '  ', signal);
+  const config = { signal, skipAuthReplay: true, refreshAuthWithoutReplay: true };
+  expect(post).toHaveBeenNthCalledWith(1, '/seller/provenance/assist', { target, locale: 'zh-CN', source_text: '数据说明' }, config);
+  expect(post).toHaveBeenNthCalledWith(2, '/seller/provenance/assist', { target, locale: 'en' }, config);
+});
+
+it.each([
+  { draft_id: '' }, { warnings: [{}] }, { missing_required_fields: null }, { draft: {} },
+  { draft: { ...card, target: { ...target, draft_id: assisted.draft_id } } },
+])('rejects unusable assist responses before replacing input %o', async invalid => {
+  vi.spyOn(api, 'post').mockResolvedValue({ data: { ...assisted, ...invalid } });
+  await expect(assistProvenance(target, 'en', '', new AbortController().signal)).rejects.toThrow('Invalid assisted draft');
+});

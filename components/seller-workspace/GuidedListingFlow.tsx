@@ -29,6 +29,8 @@ type PublicationPolish = {
 type StartListingRecovery = 'published-refusal';
 
 type Flow = {capabilities: SellerWorkspaceCapabilities | null; publicationConnection?: SellerWorkspaceConnection; samplesBlocked:boolean; stepsForContent:(content:ListingDraftContent)=>ListingStep[]; sourceCurrentDraftId:string|null; sourceLoaded:boolean; sourceDraftChanged:boolean; reloadSource:()=>Promise<void>; sourceError:string; fileRevision:number; setFilesDirty:(dirty:boolean)=>void; setListingDirty:(dirty:boolean)=>void; setLicenceDirty:(dirty:boolean)=>void; source: SourceRead|null; categories: SellerCategory[]; steps: ListingStep[]; review: ListingReview|null;
+  legalCountry?: string;
+  setLegalCountry: (country?: string) => void;
   setProvenanceDirty: (dirty: boolean) => void;
   reviewError: string; reviewLoading: boolean; publication: PublicationState|null; publicationError: string;
   refreshReview: ()=>void; refreshPublication: ()=>void; sourceSaved: (response:SourceSaveResponse)=>void; sourceSaveRefused:(message:string)=>void;
@@ -57,6 +59,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
   const [draftEditNotice, setDraftEditNotice] = useState('');
   const startAttempt=useRef<string|null>(null);
   const startPending=useRef(false);
+  const [legalCountry, setLegalCountry] = useState<string>();
   const [provenanceDirty, setProvenanceDirty] = useState(false);
   const startAnotherListing=async(recovery?:StartListingRecovery)=>{
     if(startPending.current||polishLock.current||polishEnabled&&pendingPolishAccept())return;
@@ -187,7 +190,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
     item.version === source.content.connection_version);
   const flow:Flow={capabilities,publicationConnection,startAnotherListing:recovery=>void startAnotherListing(recovery),startingListing,samplesBlocked:selectionSavePending||selectionSaveFailed,stepsForContent:content=>listingSteps({connections,source,draft:{base_listing_version_id:draft?.base_listing_version_id,version:draft?.version??0,updated_at:draft?.updated_at??'',content:{...draft?.content,...content}},categories,licensesEnabled,review:null,publication:null,pending,licenceDirty,locale}),sourceCurrentDraftId,sourceLoaded:sourceLoaded&&sourceMatchesDraft&&pointerMatchesDraft,sourceDraftChanged,reloadSource,sourceError:readError,fileRevision,setFilesDirty:dirty=>{setFilesDirty(dirty);if(dirty)setFileRevision(n=>n+1);},setListingDirty,setLicenceDirty,source,categories,steps,review,reviewError,reviewLoading,publication,publicationError,licensesEnabled,evaluationOnlyEnabled:evaluationOnlyLicenceEnabled(capabilities),navigate,
     refreshReview:()=>setReviewRetry(n=>n+1),refreshPublication:()=>setPublicationRetry(n=>n+1),sourceSaveRefused:setSourceSaveNotice,sourceSaved:value=>{setSourceSaveNotice('');setSource(value.source);setSourceCurrentDraftId(value.current_draft_id);setFilesDirty(false);},
-    setProvenanceDirty, approved:a=>setReview(r=>r?{...r,approval:a}:r),published:setPublication,
+    legalCountry, setLegalCountry, setProvenanceDirty, approved:a=>setReview(r=>r?{...r,approval:a}:r),published:setPublication,
     polishLock,polishBusy,setPolishBusy,polishPublication,polishNotice,setPolishNotice,listingDirty,
     openPublicationPolish:(item,manual)=>{
       if ((!polishEnabled && !manual) || polishLock.current || pendingPolishAccept()) return;

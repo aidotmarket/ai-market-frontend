@@ -45,7 +45,7 @@ describe('checklist reads owned at the workspace page',()=>{
    </GuidedListingFlow>);
    fireEvent.click(await screen.findByRole('button',{name:'Fill in card'}));
    expect(read).toHaveBeenCalledWith(target,expect.any(AbortSignal));
-   fireEvent.change(screen.getByLabelText('Country of the legal entity'),{target:{value:'cn'}});
+   fireEvent.change(screen.getByLabelText('Country of the legal entity'),{target:{value:'CN'}});
    fireEvent.click(screen.getByRole('button',{name:'Replace draft'}));
    expect(confirm).toHaveBeenCalledOnce();
    expect(mocks.start).not.toHaveBeenCalled();

@@ -4,19 +4,19 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import { useAuthStore } from '@/store/auth';
 import { fullCard } from '@/tests/provenanceFixture';
-import { ai, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
+import { ai, assisted, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
 import { safetyKeys, type SellerState } from '@/api/sellerProvenance';
 import { copy, type TextKey } from './copy';
 import { buildDraft, change, completedCard, problems, toAnswers } from './fields';
 import SellerProvenance, { publicationRefusal } from './SellerProvenance';
 
 const mocks = vi.hoisted(() => ({
-  locale: 'en', read: vi.fn(), save: vi.fn(), preview: vi.fn(), confirm: vi.fn(),
+  locale: 'en', assist: vi.fn(), read: vi.fn(), save: vi.fn(), preview: vi.fn(), confirm: vi.fn(),
 }));
 vi.mock('@/components/allai/AllAIContext', () => ({ useAllAILocale: () => mocks.locale }));
 vi.mock('@/api/sellerProvenance', async original => ({
   ...await original<typeof import('@/api/sellerProvenance')>(),
-  readProvenance: mocks.read, saveProvenanceDraft: mocks.save,
+  assistProvenance: mocks.assist, readProvenance: mocks.read, saveProvenanceDraft: mocks.save,
   previewProvenance: mocks.preview, confirmProvenance: mocks.confirm,
 }));
 
@@ -24,6 +24,7 @@ const auth = useAuthStore.getInitialState();
 beforeEach(() => {
   mocks.locale = 'en';
   mocks.read.mockResolvedValue(empty);
+  mocks.assist.mockResolvedValue(assisted);
   mocks.preview.mockResolvedValue(receipt);
   mocks.save.mockResolvedValue({ draft_id: ai.latest_ai_draft!.draft_id, missing_required_fields: ['decl_biometrics'] });
   mocks.confirm.mockResolvedValue({});
@@ -46,16 +47,16 @@ const leave = () => window.dispatchEvent(new Event('beforeunload', { cancelable:
 const failure = (status: number, code: string, missing_required_fields?: string[]) =>
   new AxiosError('failure', undefined, undefined, undefined, { status, data: { detail: { code, missing_required_fields } } } as never);
 
-async function start(state: SellerState = empty) {
+async function start(state: SellerState = empty, props: { listingTitle?: string; legalCountry?: string } = {}) {
   mocks.read.mockResolvedValue(state);
-  const view = render(<SellerProvenance target={target} />);
+  const view = render(<SellerProvenance target={target} {...props} />);
   await screen.findByText(copy.title[0]);
   if (!state.latest_ai_draft && !state.publication_requires_confirmation) click(state.review_status === 'none' ? 'start' : 'edit');
   return view;
 }
 function fill() {
   for (const key of safetyKeys) answer(key, 'no');
-  set('entity_jurisdiction', 'es');
+  set('entity_jurisdiction', 'ES');
   answer('export_attestation', 'confirmed_export_lawful');
   set('rights_attestation_status', 'self_attested');
 }
@@ -88,7 +89,7 @@ it('shows optional publishing, retains blank answers and requires each declarati
   expect(screen.getByText(copy.optional[0])).toBeTruthy();
   expect(screen.getByText(copy.goal[0])).toBeTruthy();
   expect(screen.queryAllByRole('radio', { checked: true })).toHaveLength(0);
-  expect((field('entity_jurisdiction') as HTMLInputElement).value).toBe('');
+  expect((field('entity_jurisdiction') as HTMLSelectElement).value).toBe('');
   click('preview');
   expect(mocks.preview).not.toHaveBeenCalled();
   fill();
@@ -114,22 +115,34 @@ it('shows required publication when indicated and translates gate refusals', asy
 it('marks AI values until edited or accepted, never answers on the seller’s behalf', async () => {
   await start(ai);
   expect(screen.queryAllByRole('radio', { checked: true })).toHaveLength(0);
-  expect(group('biometrics').getByText(copy.ai[0])).toBeTruthy();
-  expect(group('biometrics').getByText(copy.yes[0], { selector: 'span.block' })).toBeTruthy();
-  expect(group('genomics_or_clinical_health').queryByText(copy.ai[0])).toBeNull();
-  expect(group('export_attestation').getByText(copy.ai[0])).toBeTruthy();
-  expect((field('entity_jurisdiction') as HTMLInputElement).value).toBe('');
+  expect(group('biometrics').getByText('AI suggests: Yes')).toBeTruthy();
+  expect(group('scraped_platform_data').getByText('AI suggests: No')).toBeTruthy();
+  expect(group('genomics_or_clinical_health').queryByText(/AI suggests/)).toBeNull();
+  expect(group('export_attestation').getByText('AI suggests: Lawful for buyers abroad')).toBeTruthy();
+  expect((field('entity_jurisdiction') as HTMLSelectElement).value).toBe('');
   expect((field('origin_kind') as HTMLSelectElement).value).toBe('mixed');
   expect((field('synthetic_share_pct') as HTMLInputElement).value).toBe('25');
   const origin = within(field('origin_kind').parentElement!);
-  fireEvent.click(origin.getByRole('button', { name: copy.accept[0] }));
-  expect(origin.queryByText(copy.ai[0])).toBeNull();
+  expect(origin.getByText(copy.ai[0])).toBeTruthy();
+  expect((field('rights_attestation_status') as HTMLSelectElement).selectedOptions[0].textContent).toBe(copy.documentation[0]);
+  expect((field('rights_attestation_status') as HTMLSelectElement).value).toBe('');
+  expect((field('rights_evidence_ref') as HTMLInputElement).value).toBe(card.rights_evidence_ref);
+  expect(screen.getByText(copy.details[0]).closest('details')?.open).toBe(true);
+  expect(screen.queryByRole('button', { name: /Accept suggestion/ })).toBeNull();
   set('seller_notes', 'My own notes');
   expect(within(field('seller_notes').parentElement!).queryByText(copy.ai[0])).toBeNull();
-  set('rights_attestation_status', 'documented');
+  click('acceptAll');
+  expect(screen.queryByText(copy.ai[0])).toBeNull();
+  expect(screen.queryByRole('button', { name: copy.acceptAll[0] })).toBeNull();
+  expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('My own notes');
   expect((field('rights_evidence_ref') as HTMLInputElement).value).toBe(card.rights_evidence_ref);
+  expect(screen.queryAllByRole('radio', { checked: true })).toHaveLength(0);
+  expect((field('entity_jurisdiction') as HTMLSelectElement).value).toBe('');
+  expect(group('biometrics').getByText('AI suggests: Yes')).toBeTruthy();
+  expect(screen.getByText('AI suggests: Spain')).toBeTruthy();
   click('save');
   await screen.findByText(copy.saved[0]);
+  expect(mocks.save.mock.calls[0][0].privacy_and_consent).toMatchObject({ entity_jurisdiction: null, export_attestation: null });
   expect(mocks.save.mock.calls[0][0].privacy_and_consent.safety_declarations).toEqual(
     Object.fromEntries(safetyKeys.map(key => [key, null])),
   );
@@ -220,7 +233,7 @@ it('separates private details and server facts, binds the exact preview and send
   expect(buyers.queryByText(copy.biometrics[0])).toBeNull();
   const privateView = within(screen.getByText(copy.privateView[0]).parentElement!);
   expect(privateView.getByText(card.rights_evidence_ref!)).toBeTruthy();
-  expect(privateView.getByText('ES')).toBeTruthy();
+  expect(privateView.getByText('Spain')).toBeTruthy();
   expect(privateView.getByText(copy.yes[0])).toBeTruthy();
   expect(screen.getByText(copy.statement[1])).toBeTruthy();
   expect(screen.getByText(copy.binding[0])).toBeTruthy();
@@ -314,4 +327,104 @@ it('uses English and Simplified Chinese together and leaves confirmed safety ans
   expect(screen.getByText(copy.privacy[1])).toBeTruthy();
   expect(screen.queryAllByRole('radio', { checked: true })).toHaveLength(0);
   expect((screen.getByRole('combobox', { name: /Origin/ }) as HTMLSelectElement).value).toBe('mixed');
+});
+
+it('starts with safety, keeps details collapsed and suggests a known country without choosing it', async () => {
+  await start(empty, { listingTitle: 'Coastal survey', legalCountry: 'CN' });
+  const details = screen.getByText(copy.details[0]).closest('details')!;
+  expect(details.open).toBe(false);
+  expect(screen.getByText(copy.safety[0]).compareDocumentPosition(details)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(screen.getByText('From your legal identity: China')).toBeTruthy();
+  expect((field('entity_jurisdiction') as HTMLSelectElement).value).toBe('');
+  expect(screen.getByRole('option', { name: 'Spain' }).getAttribute('value')).toBe('ES');
+  click('preview');
+  expect(details.open).toBe(true);
+  fill();
+  expect(screen.queryByText(/From your legal identity/)).toBeNull();
+  await preview();
+  expect(screen.getByText('Coastal survey')).toBeTruthy();
+  expect(screen.queryByText(target.draft_id)).toBeNull();
+});
+
+it('prepares from pasted text, keeps warnings as text and uses the returned draft ID for preview', async () => {
+  await start();
+  const warning = '<b>Check the source</b>';
+  mocks.assist.mockResolvedValueOnce({ ...assisted, warnings: [warning] });
+  expect((field('sourceText') as HTMLTextAreaElement).maxLength).toBe(4000);
+  expect(screen.getByText(copy.sourceHelp[0])).toBeTruthy();
+  set('sourceText', 'README');
+  click('prepare');
+  expect(mocks.assist).toHaveBeenCalledWith(target, 'en', 'README', expect.any(AbortSignal));
+  expect((await screen.findByText(warning)).children.length).toBe(0);
+  expect(screen.getByText(copy.details[0]).closest('details')?.open).toBe(true);
+  expect(screen.queryByRole('button', { name: copy.prepare[0] })).toBeNull();
+  expect(screen.queryAllByRole('radio', { checked: true })).toHaveLength(0);
+  for (const key of safetyKeys) expect(group(key).queryByText(/AI suggests/)).toBeNull();
+  click('acceptAll');
+  fill();
+  await preview();
+  expect(mocks.preview.mock.calls[0][0].derived_from_attestation_id).toBe(assisted.draft_id);
+  expect(screen.getByText(copy.draftListing[0])).toBeTruthy();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+});
+
+it('asks before replacement, cancels in flight and ignores a late result', async () => {
+  await start(ai);
+  set('seller_notes', 'My answer');
+  click('newDraft');
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+  click('prepare');
+  expect(confirm).toHaveBeenCalledWith(copy.replace[0]);
+  expect(mocks.assist).not.toHaveBeenCalled();
+  let resolve!: (value: typeof assisted) => void;
+  mocks.assist.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  click('prepare');
+  expect(screen.getByText(copy.preparing[0])).toBeTruthy();
+  expect((button('save') as HTMLButtonElement).matches(':disabled')).toBe(true);
+  click('cancel');
+  expect(mocks.assist.mock.calls[0][3].aborted).toBe(true);
+  await act(async () => resolve(assisted));
+  expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('My answer');
+  expect(button('prepare')).toBeTruthy();
+  expect(leave()).toBe(false);
+});
+
+it.each([[404, 'assistUnavailable'], [429, 'assistLater'], [502, 'assistLater'], [422, 'assistFailure']] as const)(
+  'handles assist %i and preserves input', async (status, key) => {
+    await start();
+    set('sourceText', 'My text');
+    answer('biometrics', 'no');
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    mocks.assist.mockRejectedValueOnce(failure(status, 'failed'));
+    click('prepare');
+    await screen.findByText(copy[key][0]);
+    expect(screen.queryByRole('button', { name: copy.prepare[0] }) === null).toBe(status === 404);
+    expect(group('biometrics').getByRole('radio', { checked: true })).toBeTruthy();
+    if (status !== 404) expect((field('sourceText') as HTMLTextAreaElement).value).toBe('My text');
+  },
+);
+
+it('preserves edited values on failure and cancels assistance when the target changes', async () => {
+  const view = await start(ai);
+  set('seller_notes', 'Seller text');
+  click('newDraft');
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  mocks.assist.mockRejectedValueOnce(new Error('offline'));
+  click('prepare');
+  await screen.findByText(copy.assistFailure[0]);
+  expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Seller text');
+  mocks.assist.mockReturnValueOnce(new Promise(() => {}));
+  click('prepare');
+  const signal = mocks.assist.mock.calls[1][3];
+  await act(async () => view.rerender(<SellerProvenance target={{ kind: 'legacy_listing', listing_id: 'other' }} />));
+  expect(signal.aborted).toBe(true);
+  expect(screen.queryByDisplayValue('Seller text')).toBeNull();
+});
+
+it('prepares in Chinese and shows both languages on the two AI buttons', async () => {
+  mocks.locale = 'zh-Hans';
+  render(<SellerProvenance target={target} />);
+  fireEvent.click(await screen.findByRole('button', { name: copy.prepare.join(' ') }));
+  expect(mocks.assist).toHaveBeenCalledWith(target, 'zh-CN', '', expect.any(AbortSignal));
+  expect(await screen.findByRole('button', { name: copy.acceptAll.join(' ') })).toBeTruthy();
 });

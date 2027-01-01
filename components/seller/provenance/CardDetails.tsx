@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react';
-import { safetyKeys, targetId, type Completed, type Preview, type SellerState } from '@/api/sellerProvenance';
+import { safetyKeys, type Completed, type Preview, type SellerState } from '@/api/sellerProvenance';
 import { readProvenanceCard } from '@/lib/provenanceCard';
 import { useText } from './Form';
-import { optionLabel, toAnswers, type Field } from './fields';
+import { countryName, optionLabel, toAnswers, type Field } from './fields';
 import { copy, type TextKey } from './copy';
 
 type Row = [TextKey, ReactNode];
@@ -20,8 +20,8 @@ function Rows({ title, rows, zh }: { title: TextKey; rows: Row[]; zh: boolean })
   </section>;
 }
 
-export default function CardDetails({ card, zh, preview, state }: {
-  card: Completed; zh: boolean; preview?: Preview; state?: SellerState;
+export default function CardDetails({ card, zh, preview, state, listingTitle }: {
+  listingTitle?: string; card: Completed; zh: boolean; preview?: Preview; state?: SellerState;
 }) {
   const t = useText(zh);
   const projected = readProvenanceCard({ provenance_card: preview?.public_card });
@@ -33,8 +33,7 @@ export default function CardDetails({ card, zh, preview, state }: {
   const notes = projected ? projected.seller_declaration.seller_notes : card.seller_notes;
   const share = card.source_and_creation.synthetic_share_pct;
   return <div className="space-y-5 text-sm leading-6">
-    <Rows title="target" zh={zh} rows={[[card.target.kind, targetId(card.target)],
-      ...(card.target.kind === 'listing_version' ? [['legacy_listing', card.target.listing_id] as Row] : [])]} />
+    <Rows title="target" zh={zh} rows={[[card.target.kind, listingTitle?.trim() || t('draftListing')]]} />
     <section className="space-y-4 rounded-xl border border-indigo-200 p-3 sm:p-5">
       <h3 className="text-lg font-semibold text-indigo-950">{t('publicView')}</h3>
       <Rows title="source" zh={zh} rows={[
@@ -70,7 +69,7 @@ export default function CardDetails({ card, zh, preview, state }: {
     <section className="space-y-3 rounded-xl border border-gray-200 bg-gray-50 p-3 sm:p-5">
       <h3 className="text-lg font-semibold">{t('privateView')}</h3>
       <Rows title="safety" zh={zh} rows={[
-        ...safetyKeys.map(selected), ['entity_jurisdiction', answers.entity_jurisdiction],
+        ...safetyKeys.map(selected), ['entity_jurisdiction', countryName(answers.entity_jurisdiction)],
         selected('export_attestation'), ['rights_evidence_ref', card.rights_evidence_ref],
       ]} />
     </section>
