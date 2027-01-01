@@ -8,6 +8,8 @@ import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
 import { publicListingPriceCopy } from '@/lib/public-listing-price';
 import { useAuthStore } from '@/store/auth';
+import * as provenance from '@/api/sellerProvenance';
+import { empty } from '@/tests/sellerProvenanceFixture';
 
 const routerPush = vi.hoisted(() => vi.fn());
 const router = vi.hoisted(() => ({ push: routerPush }));
@@ -65,6 +67,23 @@ const publishedSaveModes = [
 const amountFormat = 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators.';
 
 describe('EditListingPage', () => {
+  it.each([null, 'version-1'])('targets the published listing using version %s when available', async version => {
+    const initial = useAuthStore.getInitialState();
+    useAuthStore.setState({ user: { id: 'seller' } as never, token: 'token' });
+    const read = vi.spyOn(provenance, 'readProvenance').mockResolvedValue(empty);
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, listing_version_id: version });
+    try {
+      render(<EditListingPage />);
+      await screen.findByText('Provenance & Rights');
+      expect(read).toHaveBeenCalledWith(version
+        ? { kind: 'listing_version', listing_id: 'listing-1', listing_version_id: version }
+        : { kind: 'legacy_listing', listing_id: 'listing-1' }, expect.any(AbortSignal));
+    } finally {
+      cleanup();
+      useAuthStore.setState(initial, true);
+    }
+  });
+
   beforeEach(() => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     gatewaySource.mockReset().mockReturnValue(null);

@@ -9,12 +9,18 @@ import {instrument,hash} from '@/tests/fixtures/seller-authority';
 import {WorkspaceOverview} from './WorkspaceOverview';
 import {categoryRows,guidedCapabilities,guidedConnection,emptyGuidedDraft} from '@/tests/guidedListingFixture';
 import {createStandardSelection} from '@/api/listingLicenses';
+import SellerReview from './SellerReview';
+import * as provenance from '@/api/sellerProvenance';
+import {empty, target} from '@/tests/sellerProvenanceFixture';
 const mocks=vi.hoisted(()=>({source:vi.fn(),categories:vi.fn(),review:vi.fn(),publication:vi.fn(),publish:vi.fn(),account:vi.fn(),load:vi.fn(),start:vi.fn(),draft:null as unknown}));
 vi.mock('@/api/sellerListingSource',()=>({readListingSource:async(id?:string)=>({source:await mocks.source(id),current_draft_id:id??null}),readSellerCategories:mocks.categories}));
 vi.mock('@/api/sellerListingReview',()=>({readListingReview:mocks.review}));
 vi.mock('@/api/sellerListingPublication',()=>({readPublication:mocks.publication,publishListing:mocks.publish}));
 vi.mock('@/api/capabilities',()=>({getCapabilities:mocks.account}));
-vi.mock('./SellerListingDraftStore',()=>({useSellerListingDraft:()=>({draft:mocks.draft,requestLoad:mocks.load,selectionSavePending:false,selectionSaveFailed:false,startNewDraft:mocks.start})}));
+vi.mock('./SellerListingDraftStore',()=>({
+ useSellerListingDraft:()=>({draft:mocks.draft,requestLoad:mocks.load,selectionSavePending:false,selectionSaveFailed:false,startNewDraft:mocks.start}),
+ useSellerListingDraftStatus:()=>({draft_id:(mocks.draft as {draft_id?:string})?.draft_id}),
+}));
 const source={version:1,connection_current:true,content:{connection_id:guidedConnection.id,connection_version:1,objects:[],version_mode:'current' as const}};
 const navigate=vi.fn();
 function Harness(){return <GuidedListingFlow capabilities={guidedCapabilities} connections={[guidedConnection]} view="manage" navigate={navigate}><WorkspaceOverview connections={[guidedConnection]} view="manage" onViewChange={navigate}/><Probe/></GuidedListingFlow>;}
@@ -27,6 +33,24 @@ beforeEach(()=>{
  mocks.review.mockResolvedValue({draft_version:2,source_version:1,missing_fields:[],approval:null});mocks.publication.mockResolvedValue({publication_available:true,publication:null});
 });
 describe('checklist reads owned at the workspace page',()=>{
+ it('opens the optional card for this workspace draft and guards replacement of unsaved answers',async()=>{
+  mocks.draft={...(mocks.draft as object),draft_id:target.draft_id};
+  mocks.source.mockResolvedValue(null);
+  const read=vi.spyOn(provenance,'readProvenance').mockResolvedValue(empty);
+  const confirm=vi.spyOn(window,'confirm').mockReturnValue(false);
+  try {
+   render(<GuidedListingFlow capabilities={guidedCapabilities} connections={[guidedConnection]} view="review" navigate={navigate}>
+    <SellerReview active enabled />
+    <StartProbe />
+   </GuidedListingFlow>);
+   fireEvent.click(await screen.findByRole('button',{name:'Fill in card'}));
+   expect(read).toHaveBeenCalledWith(target,expect.any(AbortSignal));
+   fireEvent.change(screen.getByLabelText('Country of the legal entity'),{target:{value:'cn'}});
+   fireEvent.click(screen.getByRole('button',{name:'Replace draft'}));
+   expect(confirm).toHaveBeenCalledOnce();
+   expect(mocks.start).not.toHaveBeenCalled();
+  } finally { read.mockRestore();confirm.mockRestore(); }
+ });
  it('renders the six task tabs plus Your listings, and one next action on every tab including manage',async()=>{
   render(<Harness/>);const checklist=screen.getByRole('complementary',{name:'Listing checklist'});
   await waitFor(()=>{
@@ -66,6 +90,10 @@ describe('checklist reads owned at the workspace page',()=>{
  });
 });
 
+function StartProbe(){
+ const flow=useListingFlow();
+ return <button onClick={()=>flow?.startAnotherListing()}>Replace draft</button>;
+}
 function GuidedPublicationProbe(){
  const flow=useListingFlow();
  return flow?.review?.approval?<SellerPublication approval={flow.review.approval} active rendered/>:null;
