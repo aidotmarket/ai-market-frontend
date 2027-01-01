@@ -1,4 +1,5 @@
 'use client';
+import Link from 'next/link';
 import {useId, useLayoutEffect, useRef, useState, type FormEvent} from 'react';
 import {createIdempotencyKey, saveConnector, SellerWorkspaceApiError, type ConnectionScope,
   type SellerWorkspaceConnection, type WholeBucketConfirmation} from '@/api/sellerWorkspace';
@@ -110,6 +111,24 @@ export default function ConnectorForm({provider, regions, connection, wholeBucke
               </select>
             </label>
             {help('region', zh.region)}
+          </div>
+          <div className="space-y-2 rounded-lg bg-indigo-50 p-4 leading-5 text-gray-800 sm:col-span-2">
+            <h3 className="font-semibold text-gray-900">Where your data is and where it goes</h3>
+            <p>Your files stay in your bucket in the region you choose. ai.market does not copy or store them. It keeps file names, sizes and listing details.</p>
+            <p>Buyers download files directly from your bucket. If a buyer is in another country, this can be a cross-border transfer.</p>
+            <p>You can connect only in the listed regions. Mainland China regions are unavailable. You can use a Hong Kong or Singapore bucket if its region is listed.</p>
+            <p>You must have the right to send your data abroad, including personal data, mapping data and other data restricted by local law. You must follow US and local export control and sanctions rules. See <Link href="/legal/terms" className="text-indigo-700 underline">Terms and Conditions 7.3, 9.1 and 9.3</Link>.</p>
+            <p>This is not legal advice. Ask your own adviser if you are unsure.</p>
+            <details lang="zh-Hans">
+              <summary className="cursor-pointer font-semibold text-indigo-700">{zh.residency.heading}</summary>
+              <div className="mt-2 space-y-2 leading-6">
+                <p>{zh.residency.files}</p>
+                <p>{zh.residency.download}</p>
+                <p>{zh.residency.regions}</p>
+                <p>{zh.residency.responsibility}<Link href="/legal/terms" className="text-indigo-700 underline">{zh.residency.terms}</Link>。</p>
+                <p>{zh.residency.advice}</p>
+              </div>
+            </details>
           </div>
           <div className="sm:col-span-2">
             <label>{provider === 'alibaba_oss' ? 'Bucket name' : 'Full bucket name including APPID (e.g. data-1234567890)'}

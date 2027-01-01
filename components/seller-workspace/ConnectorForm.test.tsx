@@ -1,11 +1,73 @@
 // @vitest-environment jsdom
-import {cleanup, fireEvent, render, screen} from '@testing-library/react';
+import {cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, expect, it, vi} from 'vitest';
+import {saveConnector} from '@/api/sellerWorkspace';
 import {storageProfiles} from '@/lib/workspaceStorage';
+import {guidedConnection} from '@/tests/guidedListingFixture';
 import ConnectorForm from './ConnectorForm';
 import StorageDisclosure from './StorageDisclosure';
 
-afterEach(cleanup);
+vi.mock('@/api/sellerWorkspace', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/sellerWorkspace')>(),
+  saveConnector: vi.fn(),
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+it.each([
+  ['alibaba_oss', 'create'], ['alibaba_oss', 'replace'],
+  ['tencent_cos', 'create'], ['tencent_cos', 'replace'],
+] as const)('shows both languages and keeps the v1 request for %s on %s', async (provider, action) => {
+  const {cloud, account, keys, regions} = storageProfiles[provider];
+  const oss = provider === 'alibaba_oss';
+  const bucket = oss ? 'seller-data' : 'seller-data-123';
+  const saved = {...guidedConnection, provider, provider_account_id: '123', region: regions[0], bucket, prefix: 'data'};
+  const connection = action === 'replace' ? saved : null;
+  const onSaved = vi.fn();
+  vi.mocked(saveConnector).mockResolvedValue({connection: saved, replayed: false});
+  render(<ConnectorForm provider={provider} regions={[regions[0]]} connection={connection} onSaved={onSaved} onClose={vi.fn()}/>);
+
+  const heading = screen.getByRole('heading', {name: 'Where your data is and where it goes'});
+  const notice = within(heading.parentElement!);
+  expect(screen.getByLabelText('Bucket region').compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(heading.compareDocumentPosition(screen.getByText('Disclosure version v1')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(notice.getByText(/ai.market does not copy or store them/)).toBeTruthy();
+  expect(notice.getByText(/cross-border transfer/)).toBeTruthy();
+  expect(notice.getByText(/if its region is listed/)).toBeTruthy();
+  expect(notice.getByText(/This is not legal advice/)).toBeTruthy();
+  expect(notice.getByRole('link', {name: 'Terms and Conditions 7.3, 9.1 and 9.3'}).getAttribute('href')).toBe('/legal/terms');
+  const chinese = notice.getByText('您的数据存在哪里，传到哪里').closest('details')!;
+  expect(chinese.lang).toBe('zh-Hans');
+  chinese.open = true;
+  for (const text of [/文件名、文件大小和上架信息/, /跨境传输/, /不提供中国大陆地域/, /出口管制及制裁/, /这不是法律建议/]) {
+    expect(within(chinese).getByText(text)).toBeTruthy();
+  }
+  expect(within(chinese).getByRole('link', {name: '《条款和条件》第 7.3、9.1 和 9.3 条'}).getAttribute('href')).toBe('/legal/terms');
+
+  const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), {target: {value}});
+  if (!connection) {
+    fill(cloud + ' ' + account, '123');
+    fill(oss ? 'Bucket name' : 'Full bucket name including APPID (e.g. data-1234567890)', bucket);
+    fill('Folder inside the bucket', 'data');
+  }
+  fill(keys[0], 'syntheticId');
+  fill(keys[1], 'syntheticSecret');
+  const checks = screen.getAllByRole('checkbox');
+  expect(checks).toHaveLength(2);
+  checks.forEach(check => fireEvent.click(check));
+  fireEvent.click(screen.getByRole('button', {name: connection ? 'Verify and replace keys' : 'Verify and connect'}));
+  await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+  expect(saveConnector).toHaveBeenCalledWith({
+    provider, account_id: '123', region: regions[0], bucket, prefix: 'data', scope: 'prefix',
+    expected_version: connection?.version ?? 0, dedicated_bucket_readonly: true,
+    bandwidth_cost_acknowledged: true, disclosure_version: 'v1',
+    ...(oss ? {access_key_id: 'syntheticId', access_key_secret: 'syntheticSecret'}
+      : {secret_id: 'syntheticId', secret_key: 'syntheticSecret'}),
+  }, expect.any(String), connection?.id);
+});
 
 it.each(['alibaba_oss', 'tencent_cos'] as const)('describes the English controls in Chinese for %s', provider => {
   const {regions, cloud, account, keys} = storageProfiles[provider];
