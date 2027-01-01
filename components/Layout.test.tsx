@@ -79,6 +79,7 @@ describe('Layout registration links', () => {
   it('links both current licence documents from the legal footer menu', () => {
     render(<Layout><div>Page content</div></Layout>);
     const legal = within(screen.getByRole('heading', { name: 'Legal' }).parentElement!);
+    expect(legal.getByRole('link', { name: 'Acceptance and disputes' }).getAttribute('href')).toBe('/legal/acceptance-and-disputes');
     expect(legal.getByRole('link', { name: 'Standard Data Licence' }).getAttribute('href')).toBe('/licenses/standard/1.1/ai-training');
     expect(legal.getByRole('link', { name: 'Marketplace Listing Covenant' }).getAttribute('href')).toBe('/licenses/marketplace-listing/1.1');
   });

@@ -18,6 +18,7 @@ const staticPages = [
   ['/vectoraiz/download', 'weekly', 0.8],
   ['/vectoraiz/docs', 'monthly', 0.7],
   ['/vectoraiz/estates', 'monthly', 0.7],
+  ['/legal/acceptance-and-disputes', 'yearly', 0.3],
   ['/legal/vectoraiz-license', 'yearly', 0.3],
   ['/partner', 'weekly', 0.8],
   ['/docs/claude', 'monthly', 0.7],

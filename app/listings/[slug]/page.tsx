@@ -129,6 +129,28 @@ function failClosed(error: unknown): never {
   throw error;
 }
 
+function CompanyPurchase({ title, slug }: { title: string; slug: string }) {
+  const subject = encodeURIComponent(`Company purchase: ${title}`);
+  const address = `https://ai.market/listings/${encodeURIComponent(slug)}`;
+  const mailto = `mailto:support@ai.market?subject=${subject}&body=${encodeURIComponent(address)}`;
+
+  return (
+    <section className="mt-5 space-y-2 border-t border-gray-200 pt-4 text-sm leading-5">
+      <h2 className="font-semibold text-gray-900">Buying for a company?</h2>
+      <p className="text-gray-600">
+        Ask us for a quote, a purchase order, tax details on your invoice or a US dollar bank transfer.
+        We&apos;ll tell you what is possible for this listing.
+      </p>
+      <a href={mailto} className="block font-medium text-indigo-700 underline underline-offset-2">
+        Ask about a company purchase
+      </a>
+      <Link href="/legal/acceptance-and-disputes" className="block text-gray-600 underline underline-offset-2">
+        How acceptance and disputes work
+      </Link>
+    </section>
+  );
+}
+
 function listingsBreadcrumbHref(referrer: string | null): string {
   const url = referrer ? URL.parse(referrer) : null;
   if (url?.origin === 'https://ai.market' && ['/listings', '/search', '/find-data'].includes(url.pathname)) {
@@ -199,8 +221,13 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       ? 'The current licence could not be verified.' : undefined;
   const {price, pricing_type: pricingType, subscription_price_monthly: monthly} = listing.pricing;
   const currency = 'currency' in listing.pricing ? listing.pricing.currency : 'USD';
-  const evaluationEligible = availability.kind === 'purchasable' && !listing.purchase_hold_reason
-    && !purchaseDisabledReason && listing.availability !== 'unavailable' && currency === 'USD'
+  const canBuyInUsd = availability.kind === 'purchasable' && !listing.purchase_hold_reason
+    && !purchaseDisabledReason && listing.availability !== 'unavailable' && currency === 'USD';
+  const showCompanyPurchase = canBuyInUsd && pricingType === 'one_time' && price >= 3000
+    && listing.fulfillment_type !== 'reference' && listing.availability !== 'display_only'
+    && !listing.is_accessible_for_free && !('free' in listing && listing.free)
+    && !('buyer_approval_required' in listing && listing.buyer_approval_required);
+  const evaluationEligible = canBuyInUsd
     && (((pricingType === 'one_time' || pricingType === 'both') && price >= 3000)
       || ((pricingType === 'subscription' || pricingType === 'both') && (monthly ?? price) >= 3000));
   // Advisory placement only (default off): the server review and write decide every request.
@@ -479,6 +506,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             )}
             {evaluationEligible && <EvaluationButton />}
             {showEnterpriseRequest && <EnterpriseSettlementRequest listingId={listing.id} slug={listing.slug} />}
+            {showCompanyPurchase && <CompanyPurchase title={listing.title} slug={listing.slug} />}
           </div>
 
           {/* Legacy license */}
