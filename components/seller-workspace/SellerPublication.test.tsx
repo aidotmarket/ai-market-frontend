@@ -46,6 +46,16 @@ it('restores publication status without publishing again',async()=>{
   await screen.findByText(/published and available/);expect(api.publishListing).not.toHaveBeenCalled();
   expect(screen.queryByText(/approved listing is private/)).toBeNull();
 });
+it('keeps publication retryable after a malformed 422',async()=>{
+  api.publishListing.mockRejectedValueOnce({isAxiosError:true,response:{status:422,data:{detail:[{loc:{}}]}}}).mockResolvedValueOnce(publication);
+  render(<SellerPublication approval={approval} active rendered/>);
+  const publish=await screen.findByRole<HTMLButtonElement>('button',{name:'Publish this listing'});
+  fireEvent.click(publish);
+  await screen.findByRole('alert');
+  expect(publish.disabled).toBe(false);
+  fireEvent.click(publish);
+  await screen.findByText(/published and available/);
+});
 it('keeps the same identity when publication outcome is unknown',async()=>{
   api.publishListing.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(publication);
   render(<SellerPublication approval={approval} active rendered/>);

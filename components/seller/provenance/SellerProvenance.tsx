@@ -28,7 +28,7 @@ const reasons = [
 export function publicationRefusal(error: unknown, zh: boolean) {
   const { code } = provenanceError(error);
   const key = code === 'ELIGIBILITY_ATTESTATION_REQUIRED' || code === 'PROVENANCE_CONFIRMATION_REQUIRED'
-    ? 'required' : messages.find(message => message === code && message !== 'missing');
+    ? 'required' : ([reviewRequired, blocked] as const).find(message => message === code);
   return key && (zh ? copy[key].join(' ') : copy[key][0]);
 }
 
@@ -88,11 +88,14 @@ function Loader({ target, active = true, zh, ...props }: Props & { zh: boolean }
     });
     return () => controller.abort();
   }, [initialTarget, retry, started]);
-  if (!state && !failed) return null;
-  if (!state) return <p role="alert" className="text-sm text-red-800">
-    {t('title')} · {t('failure')} <button type="button" className="underline" onClick={() => setRetry(n => n + 1)}>{t('retry')}</button>
-  </p>;
-  return <Editor target={initialTarget} state={state} zh={zh} {...props} refresh={() => setRetry(n => n + 1)} />;
+  if (!state) return null;
+  const refresh = () => setRetry(n => n + 1);
+  return <>
+    {failed && <p role="alert" className="text-sm text-red-800">
+      {t('title')} · <span>{t('failure')}</span> <button type="button" className="underline" onClick={refresh}>{t('retry')}</button>
+    </p>}
+    <Editor target={initialTarget} state={state} zh={zh} {...props} refresh={refresh} />
+  </>;
 }
 
 function missingFields(names: string[] = []) {
@@ -115,7 +118,8 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
   const [assisting, setAssisting] = useState(false);
   const assistant = useRef<AbortController | null>(null);
   const [edited, setEdited] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [answersDirty, setAnswersDirty] = useState(false);
+  const dirty = answersDirty || source.length > 0;
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const [preview, setPreview] = useState<{ card: Completed; receipt: Preview }>();
@@ -189,7 +193,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
   function applyChanges(next: ReturnType<typeof initialAnswers>) {
     setForm(next);
     setEdited(true);
-    setDirty(true);
+    setAnswersDirty(true);
     setErrors({});
     setError(undefined);
     setMissing([]);
@@ -218,7 +222,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
       setWarnings(result.warnings);
       setSource('');
       setShowAssist(false);
-      setDirty(false);
+      setAnswersDirty(false);
       setEdited(false);
       setErrors({});
       edit();
@@ -258,14 +262,14 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
         setDraftMissing(fields);
         setShowAssist(false);
         setMissing(fields);
-        setDirty(false);
+        setAnswersDirty(false);
         setNotice('saved');
       } else if (action === 'preview') {
         const card = completedCard(target, answers, draftId);
         const receipt = await previewProvenance(card);
         setPreview({ card, receipt });
         setChecked(false);
-        setDirty(true);
+        setAnswersDirty(true);
       } else if (checked && preview) {
         clearPreview();
         if (preview.receipt.expires_at && Date.parse(preview.receipt.expires_at) <= Date.now()) {
@@ -276,7 +280,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
         setForm(initialAnswers(preview.card, false));
         setDraftId(undefined);
         setDraftMissing([]);
-        setDirty(false);
+        setAnswersDirty(false);
         setEdited(false);
         setWarnings([]);
         setAssistError(undefined);

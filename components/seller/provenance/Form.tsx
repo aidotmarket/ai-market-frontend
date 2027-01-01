@@ -63,11 +63,14 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
     const error = errors[field];
     const country = field === 'entity_jurisdiction';
     const identity = country && !answers[field] && legalCountry !== value && countryName(legalCountry);
+    const showProposal = isPrivateAnswer(field) || field === 'rights_attestation_status';
     const suggestion = country ? countryName(value) :
-      value === 'confirmed_export_lawful' ? label('exportSuggestion') : value && label(optionLabel(field, value));
+      value === 'confirmed_export_lawful' ? label('exportSuggestion') :
+      field === 'rights_attestation_status' && value === 'documented' ? label('documentation') :
+      value && label(optionLabel(field, value));
     return <div id={id + field + '-hint'} className="space-y-1">
-      {value && !isPrivateAnswer(field) && <span className="text-xs font-medium text-indigo-800">{t('ai')}</span>}
-      {isPrivateAnswer(field) && suggestion && <p className="text-sm text-indigo-800">
+      {value && !showProposal && <span className="text-xs font-medium text-indigo-800">{t('ai')}</span>}
+      {showProposal && suggestion && <p className="text-sm text-indigo-800">
         {t('suggests')} {suggestion}
       </p>}
       {identity && <p className="text-sm text-gray-600">{t('identityCountry')} {identity}</p>}
@@ -101,10 +104,8 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
       'aria-invalid': !!errors[key], 'aria-describedby': id + key + '-hint' };
   }
   function select(key: SelectField) {
-    const proposed = key === 'rights_attestation_status' ? suggestions[key] : undefined;
-    const placeholder = proposed === 'documented' ? 'documentation' : optionLabel(key, proposed ?? 'unspecified');
     return field(key, <select {...props(key)} onChange={event => update(key, event.target.value)}>
-      <option value="" disabled={!!proposed}>{label(placeholder)}</option>
+      <option value="">{label('unspecified')}</option>
       {options[key].map(value => <option key={value} value={value}
         disabled={key === 'frontier_model_mixing' && answers.human_synthetic_split === 'human_only' && value !== 'none'}>
         {label(optionLabel(key, value))}

@@ -32,7 +32,7 @@ export default function CardDetails({ card, zh, publicCard, listingTitle }: {
   const facts = publicCard?.platform_checked_facts;
   const share = (publicCard ?? card).source_and_creation.synthetic_share_pct;
   return <div className="space-y-5 text-sm leading-6">
-    <Rows title="target" zh={zh} rows={[[card.target.kind, listingTitle?.trim() || t('draftListing')]]} />
+    <Rows title="target" zh={zh} rows={[[card.target.kind, listingTitle?.trim() || t(card.target.kind === 'workspace_draft' ? 'draftListing' : 'thisListing')]]} />
     <section className="space-y-4 rounded-xl border border-indigo-200 p-3 sm:p-5">
       <h3 className="text-lg font-semibold text-indigo-950">{t('publicView')}</h3>
       <Rows title="source" zh={zh} rows={[

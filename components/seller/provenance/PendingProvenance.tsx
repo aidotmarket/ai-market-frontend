@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
-import type { Completed } from '@/api/sellerProvenance';
+import { targetId, type Completed } from '@/api/sellerProvenance';
 import { matchesProvenanceFields } from '@/lib/provenanceCard';
 import schema from '@/public/schemas/provenance-card-confirm.v1.json';
 import { problems, toAnswers } from './fields';
@@ -19,12 +19,19 @@ export function readPendingProvenance(summary: Record<string, unknown>): Complet
     return null;
   }
   if (!matchesProvenanceFields(schema, card)) return null;
-  const completed = card as Completed;
+  const completed = card as Completed & { expected_card_sha256?: string };
   const target = completed.target;
-  const validTarget = target.kind === 'workspace_draft' ? target.draft_id :
-    target.kind === 'connector_preparation' ? target.preparation_id :
-    target.kind === 'listing_version' ? target.listing_id && target.listing_version_id : target.listing_id;
-  return validTarget && !Object.keys(problems(toAnswers(completed))).length ? completed : null;
+  const id = targetId(target);
+  const ids = Object.entries(target).filter(([key, value]) => key !== 'kind' && value != null);
+  if (!id || ids.length !== 1 ||
+      (terms?.target_kind !== undefined && terms.target_kind !== target.kind) ||
+      (terms?.target_id !== undefined && terms.target_id !== id)) return null;
+
+  // The server also hashes the live content binding. Compare the hashes available to this review.
+  const hash = terms?.completed_card_sha256;
+  if (hash !== undefined && (!matchesProvenanceFields(schema.properties.expected_card_sha256, hash) ||
+      (completed.expected_card_sha256 !== undefined && hash !== completed.expected_card_sha256))) return null;
+  return Object.keys(problems(toAnswers(completed))).length ? null : completed;
 }
 
 export default function PendingProvenance({ summary, card, children }: { summary: Record<string, unknown>; card: Completed | null | undefined; children: ReactNode }) {

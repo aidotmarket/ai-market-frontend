@@ -57,25 +57,63 @@ it('shows the entire provenance request and uses the existing pending action dec
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
   expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'confirm', action.summary_hash);
 });
-it.each([undefined, '{', { ...card, seller_notes: 42 }])('allows only decline for unreadable provenance %o', async value => {
-  const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
-    card, provenance_card: card, binding_terms: { card: value, provenance_card: card } };
+async function expectDeclineOnly(summary: Record<string, unknown>) {
   mocks.get.mockResolvedValue({ ...action, summary });
   render(<PendingActionPage />);
   await screen.findByText(copy.pendingUnavailable[0]);
   expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Decline' }));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Decline' })); });
   expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'decline', action.summary_hash);
+}
+
+it.each([undefined, '{', { ...card, seller_notes: 42 }])('allows only decline for unreadable provenance %o', async value => {
+  const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
+    card, provenance_card: card, binding_terms: { card: value, provenance_card: card } };
+  await expectDeclineOnly(summary);
+});
+
+const source = card.source_and_creation;
+it.each([
+  { card: { ...card, target: { ...target, listing_id: target.draft_id } } },
+  { card: { ...card, target: { kind: 'listing_version', listing_id: target.draft_id, listing_version_id: mocks.id } } },
+  { card: { ...card, target: { kind: 'legacy_listing', draft_id: target.draft_id } } },
+  { target_kind: 'legacy_listing' },
+  { target_id: mocks.id },
+  { completed_card_sha256: 'invalid' },
+  { card: { ...card, expected_card_sha256: 'b'.repeat(64) }, completed_card_sha256: 'a'.repeat(64) },
+  { card: { ...card, source_and_creation: { ...source, human_synthetic_split: 'human_only', frontier_model_mixing: 'none', frontier_model_families: [] } } },
+  { card: { ...card, source_and_creation: { ...source, synthetic_share_pct: null } } },
+  { card: { ...card, source_and_creation: { ...source, frontier_model_mixing: 'none' } } },
+  { card: { ...card, source_and_creation: { ...source, frontier_model_families: [] } } },
+  { card: { ...card, source_and_creation: { ...source, human_synthetic_split: 'human_only', synthetic_share_pct: null } } },
+  { card: { ...card, rights_attestation_status: 'self_attested' } },
+  { card: { ...card, rights_evidence_ref: null } },
+])('allows only decline for inconsistent provenance terms %o', async invalid => {
+  const summary = { ...action.summary, action: 'provenance.request_confirm', binding_terms: { card, ...invalid } };
+  await expectDeclineOnly(summary);
+});
+
+it.each([
+  { kind: 'listing_version', listing_version_id: mocks.id },
+  { kind: 'legacy_listing', listing_id: mocks.id },
+  { kind: 'direct_staged', listing_id: mocks.id },
+  { kind: 'connector_preparation', preparation_id: mocks.id },
+])('uses a listing fallback for $kind', async target => {
+  const summary = { ...action.summary, action: 'provenance.request_confirm',
+    binding_terms: { card: { ...card, target }, target_kind: target.kind, target_id: mocks.id } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  await review();
+  expect(screen.getByText('This listing')).toBeTruthy();
 });
 
 it('uses the listing title in a provenance action without displaying version or listing IDs', async () => {
-  const version = { kind: 'listing_version', listing_id: target.draft_id, listing_version_id: '720f9390-4b54-4b0e-bb46-c60146b87c8c' };
+  const version = { kind: 'listing_version', listing_version_id: '720f9390-4b54-4b0e-bb46-c60146b87c8c' };
   const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
     binding_terms: { card: JSON.stringify({ ...card, target: version }), listing_title: 'Road traffic' } };
   mocks.get.mockResolvedValue({ ...action, summary });
   await review();
   expect(screen.getByText('Road traffic', { selector: 'dd[dir=auto]' })).toBeTruthy();
-  expect(screen.queryByText(version.listing_id)).toBeNull();
+  expect(screen.queryByText(target.draft_id)).toBeNull();
   expect(screen.queryByText(version.listing_version_id)).toBeNull();
 });
 

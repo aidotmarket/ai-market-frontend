@@ -34,7 +34,7 @@ export const ai: SellerState = {
 };
 export const receipt: Preview = {
   public_card: fullCard,
-  expected_card_sha256: '6'.repeat(64), preview_token: 'opaque-preview-token',
+  expected_card_sha256: fullCard.seller_declaration.card_sha256, preview_token: 'opaque-preview-token',
   expires_at: new Date(Date.now() + 900_000).toISOString(),
 };
 

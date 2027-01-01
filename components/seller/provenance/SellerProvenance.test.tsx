@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
+import { api } from '@/api/client';
 import { useAuthStore } from '@/store/auth';
 import { fullCard } from '@/tests/provenanceFixture';
 import { ai, assisted, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
@@ -74,14 +75,29 @@ it('leaves no UI on 404 and only reads when the step is active', async () => {
   expect(view.container.innerHTML).toBe('');
 });
 
-it('offers retry for a failed read and never turns it into a write', async () => {
+it.each([new Error('offline'), failure(503, 'unavailable'), new AxiosError('timeout', 'ECONNABORTED')])(
+  'keeps the first failed read silent %o', async error => {
+    mocks.read.mockRejectedValueOnce(error);
+    const view = render(<SellerProvenance target={target} />);
+    await act(async () => {});
+    expect(mocks.read).toHaveBeenCalledOnce();
+    expect(view.container.innerHTML).toBe('');
+  },
+);
+
+it('offers retry after an established read fails without repeating the write', async () => {
+  await start();
+  fill();
+  await preview();
   mocks.read.mockRejectedValueOnce(new Error('offline'));
-  render(<SellerProvenance target={target} />);
-  await screen.findByRole('alert');
+  fireEvent.click(screen.getByRole('checkbox'));
+  click('confirm');
+  await screen.findByText(copy.failure[0]);
   click('retry');
-  await screen.findByText(copy.title[0]);
+  await waitFor(() => expect(screen.queryByText(copy.failure[0])).toBeNull());
+  expect(mocks.read).toHaveBeenCalledTimes(3);
   expect(mocks.save).not.toHaveBeenCalled();
-  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.confirm).toHaveBeenCalledOnce();
 });
 
 it('shows optional publishing, retains blank answers and requires each declaration, country, export and rights', async () => {
@@ -109,7 +125,13 @@ it('shows required publication when indicated and translates gate refusals', asy
   for (const code of ['ELIGIBILITY_ATTESTATION_REQUIRED', 'PROVENANCE_CONFIRMATION_REQUIRED']) {
     expect(publicationRefusal(failure(409, code), true)).toContain(copy.required[1]);
   }
-  expect(publicationRefusal(failure(409, 'unrelated'), false)).toBeUndefined();
+  for (const code of ['ELIGIBILITY_AMBER_REVIEW_REQUIRED', 'ELIGIBILITY_RED_ZONE_BLOCKED'] as const) {
+    expect(publicationRefusal(failure(409, code), false)).toBe(copy[code][0]);
+  }
+  for (const code of ['unrelated', 'CSRF_REQUIRED', 'ELIGIBILITY_STATE_UNAVAILABLE',
+    'PROVENANCE_DRAFT_HASH_MISMATCH', 'PROVENANCE_PREVIEW_INVALID_OR_EXPIRED']) {
+    expect(publicationRefusal(failure(409, code), false)).toBeUndefined();
+  }
 });
 
 it('marks AI values until edited or accepted, never answers on the seller’s behalf', async () => {
@@ -124,7 +146,8 @@ it('marks AI values until edited or accepted, never answers on the seller’s be
   expect((field('synthetic_share_pct') as HTMLInputElement).value).toBe('25');
   const origin = within(field('origin_kind').parentElement!);
   expect(origin.getByText(copy.ai[0])).toBeTruthy();
-  expect((field('rights_attestation_status') as HTMLSelectElement).selectedOptions[0].textContent).toBe(copy.documentation[0]);
+  expect((field('rights_attestation_status') as HTMLSelectElement).selectedOptions[0].textContent).toBe(copy.unspecified[0]);
+  expect(screen.getByText('AI suggests: Seller-supplied documentation')).toBeTruthy();
   expect((field('rights_attestation_status') as HTMLSelectElement).value).toBe('');
   expect((field('rights_evidence_ref') as HTMLInputElement).value).toBe(card.rights_evidence_ref);
   expect(screen.getByText(copy.details[0]).closest('details')?.open).toBe(true);
@@ -183,6 +206,22 @@ it('requires a valid share, model families and evidence and clears incompatible 
   expect(buildDraft(target, change(full, 'rights_attestation_status', 'self_attested')).rights_evidence_ref).toBeNull();
 });
 
+it('protects pasted source alone and preserves it when navigation is cancelled', async () => {
+  await start();
+  set('sourceText', 'README');
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+  const link = document.createElement('a');
+  link.href = '/dashboard';
+  document.body.append(link);
+  expect(link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))).toBe(false);
+  link.remove();
+  expect(confirm).toHaveBeenCalledWith(copy.leave[0]);
+  expect(leave()).toBe(false);
+  expect((field('sourceText') as HTMLTextAreaElement).value).toBe('README');
+  set('sourceText', '');
+  expect(leave()).toBe(true);
+});
+
 it('keeps unsaved data on a failed draft request and allows the seller to cancel navigation', async () => {
   await start();
   set('rights_attestation_status', 'self_attested');
@@ -199,6 +238,19 @@ it('keeps unsaved data on a failed draft request and allows the seller to cancel
   link.remove();
   expect(confirm).toHaveBeenCalledWith(copy.leave[0]);
   expect(leave()).toBe(false);
+});
+
+it('withholds confirmation when the public projection has a different hash', async () => {
+  const { previewProvenance } = await vi.importActual<typeof import('@/api/sellerProvenance')>('@/api/sellerProvenance');
+  mocks.preview.mockImplementationOnce(previewProvenance);
+  vi.spyOn(api, 'post').mockResolvedValue({ data: { ...receipt, expected_card_sha256: '6'.repeat(64) } });
+  await start();
+  fill();
+  click('preview');
+  await screen.findByText(copy.previewUnavailable[0]);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: copy.confirm[0] })).toBeNull();
+  expect(mocks.confirm).not.toHaveBeenCalled();
 });
 
 it('uses the server projection of the notes and keeps private details out of the public preview', async () => {

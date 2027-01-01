@@ -115,7 +115,8 @@ export function problems(answers: Answers, draft = false) {
     if (!answers[field] && (!draft || field === 'rights_attestation_status')) errors[field] = 'missing';
   }
   if (answers.entity_jurisdiction && !countryName(answers.entity_jurisdiction)) errors.entity_jurisdiction = 'countryHelp';
-  if (answers.human_synthetic_split === 'hybrid' && !/^(?:\d{1,2}|100)$/.test(answers.synthetic_share_pct ?? '')) {
+  const hybrid = answers.human_synthetic_split === 'hybrid';
+  if (hybrid ? !/^(?:\d{1,2}|100)$/.test(answers.synthetic_share_pct ?? '') : !!answers.synthetic_share_pct) {
     errors.synthetic_share_pct = 'shareError';
   }
   if (needsFamilies(answers)) {
@@ -124,13 +125,16 @@ export function problems(answers: Answers, draft = false) {
       errors.frontier_model_families = 'familiesHelp';
     }
     if (answers.human_synthetic_split === 'human_only') errors.frontier_model_mixing = 'humanError';
+  } else if (answers.frontier_model_families) {
+    errors.frontier_model_families = 'familiesHelp';
   }
   if (answers.collection_window_end && answers.collection_window_start &&
       answers.collection_window_end < answers.collection_window_start) errors.collection_window_end = 'dateError';
   const excluded = exclusions(answers);
   if (excluded.length > 32 || excluded.some(name => Array.from(name).length > 64)) errors.benchmark_exclusions = 'exclusionsHelp';
-  if (answers.rights_attestation_status === 'documented' &&
-      (!answers.rights_evidence_ref?.trim() || Array.from(answers.rights_evidence_ref).length > 256)) {
+  if ((answers.rights_attestation_status === 'self_attested' && answers.rights_evidence_ref) ||
+      (answers.rights_attestation_status === 'documented' &&
+       (!answers.rights_evidence_ref?.trim() || Array.from(answers.rights_evidence_ref).length > 256))) {
     errors.rights_evidence_ref = 'referenceHelp';
   }
   if (Array.from(answers.seller_notes ?? '').length > 500) errors.seller_notes = 'notesHelp';

@@ -10,6 +10,7 @@ import {WorkspaceOverview} from './WorkspaceOverview';
 import {categoryRows,guidedCapabilities,guidedConnection,emptyGuidedDraft} from '@/tests/guidedListingFixture';
 import {createStandardSelection} from '@/api/listingLicenses';
 import SellerReview from './SellerReview';
+import {api} from '@/api/client';
 import * as provenance from '@/api/sellerProvenance';
 import {empty, target} from '@/tests/sellerProvenanceFixture';
 const mocks=vi.hoisted(()=>({source:vi.fn(),categories:vi.fn(),review:vi.fn(),publication:vi.fn(),publish:vi.fn(),account:vi.fn(),load:vi.fn(),start:vi.fn(),draft:null as unknown}));
@@ -33,6 +34,22 @@ beforeEach(()=>{
  mocks.review.mockResolvedValue({draft_version:2,source_version:1,missing_fields:[],approval:null});mocks.publication.mockResolvedValue({publication_available:true,publication:null});
 });
 describe('checklist reads owned at the workspace page',()=>{
+ it('keeps Review usable when the seller reason codes are malformed',async()=>{
+  mocks.draft={...(mocks.draft as object),draft_id:target.draft_id};
+  mocks.review.mockResolvedValue({draft_version:2,source_version:1,fields:{title:'Sales'},rendered_html:'<p>Sales</p>',missing_fields:[],approval:null});
+  const get=vi.spyOn(api,'get').mockResolvedValue({data:{...empty,seller_visible_reason_codes:[{}]}});
+  try {
+   render(<GuidedListingFlow capabilities={guidedCapabilities} connections={[guidedConnection]} view="review" navigate={navigate}>
+    <SellerReview active enabled />
+   </GuidedListingFlow>);
+   const refresh=await screen.findByRole<HTMLButtonElement>('button',{name:'Refresh saved review'});
+   await waitFor(()=>expect(get).toHaveBeenCalledWith('/seller/provenance',expect.anything()));
+   expect(screen.queryByText('Provenance & Rights')).toBeNull();
+   await waitFor(()=>expect(refresh.disabled).toBe(false));
+   fireEvent.click(refresh);
+   await waitFor(()=>expect(mocks.review).toHaveBeenCalledTimes(2));
+  } finally { get.mockRestore(); }
+ });
  it('opens the optional card for this workspace draft and guards replacement of unsaved answers',async()=>{
   mocks.draft={...(mocks.draft as object),draft_id:target.draft_id};
   mocks.source.mockResolvedValue(null);

@@ -32,6 +32,32 @@ it('treats only GET 404 as disabled', async () => {
   await expect(readProvenance(target, signal)).rejects.toThrow('offline');
 });
 
+it('accepts complete seller reads with draft and confirmed metadata', async () => {
+  const data = {
+    ...ai, latest_confirmed_card: { ...card, card_sha256: receipt.expected_card_sha256, attested_at: '2026-01-01T00:00:00Z' },
+    model_weight_and_commercial_rights: receipt.public_card.model_weight_and_commercial_rights,
+    platform_checked_facts: receipt.public_card.platform_checked_facts,
+  };
+  vi.spyOn(api, 'get').mockResolvedValue({ data });
+  expect(await readProvenance(target, new AbortController().signal)).toEqual(data);
+});
+
+it.each([
+  { latest_ai_draft: {} },
+  { latest_ai_draft: { ...ai.latest_ai_draft, target: { ...target, listing_id: assisted.draft_id } } },
+  { latest_ai_draft: { ...ai.latest_ai_draft, missing_required_fields: [null] } },
+  { latest_ai_draft: { ...ai.latest_ai_draft, target: { ...target, draft_id: assisted.draft_id } } },
+  { latest_confirmed_card: { ...card, source_and_creation: {} } },
+  { seller_visible_reason_codes: 'policy_deny' },
+  { seller_visible_reason_codes: [{}] },
+  { platform_checked_facts: { file_hashes: [null] } },
+  { model_weight_and_commercial_rights: { ai_rights_scope: {} } },
+  { publication_requires_confirmation: 'false' },
+])('treats malformed seller state as unavailable %o', async invalid => {
+  vi.spyOn(api, 'get').mockResolvedValue({ data: { ...empty, ...invalid } });
+  expect(await readProvenance(target, new AbortController().signal)).toBeNull();
+});
+
 it('sends only writable fields, preserves the preview binding and takes CSRF from the current token', async () => {
   const requests: InternalAxiosRequestConfig[] = [];
   const adapter = api.defaults.adapter;
@@ -69,7 +95,7 @@ it('accepts a preview with only the token, expected hash and public card', async
   expect(await previewProvenance(card)).toEqual(data);
 });
 
-it.each([{ expected_card_sha256: 'bad' }, { preview_token: '' }, { expires_at: 'unknown' },
+it.each([{ expected_card_sha256: '6'.repeat(64) }, { expected_card_sha256: 'bad' }, { preview_token: '' }, { expires_at: 'unknown' },
   { public_card: undefined }, { public_card: {} }])(
   'rejects malformed preview data %o', async invalid => {
     vi.spyOn(api, 'post').mockResolvedValue({ data: { ...receipt, ...invalid } });

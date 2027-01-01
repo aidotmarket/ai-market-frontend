@@ -8,6 +8,7 @@ import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
 import { publicListingPriceCopy } from '@/lib/public-listing-price';
 import { useAuthStore } from '@/store/auth';
+import { api } from '@/api/client';
 import * as provenance from '@/api/sellerProvenance';
 import { empty } from '@/tests/sellerProvenanceFixture';
 
@@ -513,6 +514,34 @@ describe('EditListingPage', () => {
       await waitFor(() => expect(toast).toHaveBeenCalledExactlyOnceWith(LISTING_ACTION_FALLBACK, 'error'));
       expect(log).toHaveBeenCalledExactlyOnceWith('Listing action failed', error);
     } finally { log.mockRestore(); }
+  });
+
+  it('keeps publication usable with a malformed card read and validation error', async () => {
+    const initial = useAuthStore.getInitialState();
+    useAuthStore.setState({ user: { id: 'seller' } as never, token: 'token' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const get = vi.spyOn(api, 'get').mockImplementation(async url => {
+      if (url !== '/seller/provenance') throw new Error('Unavailable');
+      return { data: { ...empty, latest_ai_draft: {} } };
+    });
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+    listingsApi.publishListing.mockRejectedValueOnce({
+      isAxiosError: true, response: { status: 422, data: { detail: [{ loc: {} }] } },
+    });
+    try {
+      render(<EditListingPage />);
+      const publish = await screen.findByRole<HTMLButtonElement>('button', { name: 'Publish' });
+      await waitFor(() => expect(get).toHaveBeenCalledWith('/seller/provenance', expect.anything()));
+      expect(screen.queryByText('Provenance & Rights')).toBeNull();
+      fireEvent.click(publish);
+      await waitFor(() => expect(toast).toHaveBeenCalled());
+      expect(publish.disabled).toBe(false);
+      fireEvent.click(publish);
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing published', 'success'));
+    } finally {
+      cleanup();
+      useAuthStore.setState(initial, true);
+    }
   });
 
   it('shows Publish and not Unpublish for unlisted listings, then marks publish success locally', async () => {
