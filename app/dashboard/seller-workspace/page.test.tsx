@@ -470,6 +470,8 @@ describe('SellerWorkspacePage safety boundaries', () => {
     });
     expect(screen.getByText('server-external-id')).not.toBeNull();
     expect(screen.getByText(/trust-policy-secret/)).not.toBeNull();
+    expect(screen.queryByText('Where your data is and where it goes')).toBeNull();
+    expect(screen.queryByText('您的数据存在哪里，传到哪里')).toBeNull();
 
     act(() => vi.advanceTimersByTime(59_999));
     expect(screen.getByText('server-external-id')).not.toBeNull();
@@ -509,6 +511,8 @@ describe('SellerWorkspacePage safety boundaries', () => {
     });
     expect(screen.getByText('server-external-id')).not.toBeNull();
     expect(screen.getByText(/trust-policy-secret/)).not.toBeNull();
+    expect(screen.queryByText('Where your data is and where it goes')).toBeNull();
+    expect(screen.queryByText('您的数据存在哪里，传到哪里')).toBeNull();
 
     act(() => vi.advanceTimersByTime(60_000));
     expect(screen.queryByText('server-external-id')).toBeNull();

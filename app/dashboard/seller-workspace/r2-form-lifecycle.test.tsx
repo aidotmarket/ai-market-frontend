@@ -165,6 +165,8 @@ it.each(['replacement', 'creation'])('retains the idle %s child and typed keys o
   await screen.findByRole('button', { name: 'Replace access keys' });
   const open = target === 'replacement' ? replace : add;
   open();
+  expect(screen.queryByText('Where your data is and where it goes')).toBeNull();
+  expect(screen.queryByText('您的数据存在哪里，传到哪里')).toBeNull();
   change('Access Key ID', 'c'.repeat(32));
   change('Secret Access Key', 'e'.repeat(64));
   fireEvent.click(screen.getByRole('checkbox'));
