@@ -12,6 +12,7 @@ describe('storage setup guidance', () => {
     expect(connect).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText('Continue to AWS connection'));
     expect(connect).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[lang="zh-Hans"]')).toBeNull();
   });
   it('does not bypass unavailable connections after walking through setup', () => {
     const connect = vi.fn();
@@ -27,15 +28,28 @@ describe('storage setup guidance', () => {
     fireEvent.click(screen.getByText('I already have storage and files'));
     expect(screen.getByText(/Object Read only keys restricted to this dedicated bucket/)).toBeTruthy();
     expect(screen.queryByText('Continue to AWS connection')).toBeNull();
+    expect(document.querySelector('[lang="zh-Hans"]')).toBeNull();
   });
 });
 
 it.each(['alibaba_oss','tencent_cos'] as const)('shows a private bucket CORS rule and billing help for %s', provider => {
+  const oss = provider === 'alibaba_oss';
+  const egress = oss ? '外网流出流量' : '外网下行流量';
   render(<StorageSetupGuide provider={provider} canConnectAWS={false} onConnectAWS={vi.fn()} onClose={vi.fn()}/>);
-  expect(screen.getByText(/export compliance/).textContent).toContain(provider==='alibaba_oss' ? 'UID' : 'APPID');
-  expect(screen.getByText(/Open .*\(new tab\)/).getAttribute('href')).toBe(provider==='alibaba_oss'
+  expect(screen.getByText(/export compliance/).textContent).toContain(oss ? 'UID' : 'APPID');
+  expect(screen.getByText(/数据出境）。.*不能证明数据出境合规/).lang).toBe('zh-Hans');
+  expect(screen.getByText(/Open .*\(new tab\)/).getAttribute('href')).toBe(oss
     ? 'https://home.console.alibabacloud.com/' : 'https://console.tencentcloud.com/cos');
-  fireEvent.click(screen.getByText('I already have storage and files'));
+  for (const title of [oss ? '创建存储空间' : '创建存储桶', '添加文件', '连接到 ai.market']) {
+    fireEvent.click(screen.getByText('Continue guide'));
+    expect(screen.getByText(title).lang).toBe('zh-Hans');
+    if (title === '添加文件') {
+      expect(screen.getByText(/如果在批准后更改了文件，请保存您的选择并重新批准。/).lang).toBe('zh-Hans');
+    }
+  }
+  expect(screen.getByText(/请在 Workspace（工作区）中更换密钥/).lang).toBe('zh-Hans');
+  expect(screen.getByText(`Cloudflare R2 的${egress}免费，而您的账号需按${egress}和请求次数付费。连接前请查看您账号适用的费率。`).lang).toBe('zh-Hans');
+  expect(screen.getByText(/跨域/).lang).toBe('zh-Hans');
   expect(screen.getByText(/public internet/)).toBeTruthy();
   expect(screen.getByText(/Cloudflare R2’s \$0 egress/)).toBeTruthy();
   expect(screen.getByLabelText(/browser download settings/).textContent).toBe(`<CORSRule>

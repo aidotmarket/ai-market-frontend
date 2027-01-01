@@ -272,7 +272,7 @@ export default function LoginForm() {
 
           {magicLinkRequestedFor && loginMode === 'magic-link' && (
             <div role="status" className="rounded-lg bg-green-50 border border-green-200 px-4 py-3 text-sm text-green-700">
-              Email link requested for {magicLinkRequestedFor}. Check your inbox and spam folder. If it does not arrive, try again or continue with Google.
+              Email link requested for {magicLinkRequestedFor}. Check your inbox and spam folder. If it does not arrive, try again or sign in with your password. If your account has no password yet, use “Forgot your password?” to set one. New to ai.market? Sign up with a password instead.
             </div>
           )}
 
