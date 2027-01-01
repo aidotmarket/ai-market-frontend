@@ -593,6 +593,49 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   return renderToStaticMarkup(element);
 }
 
+describe('company purchases in the server-rendered price card', () => {
+  const pricing = { price: 3000, pricing_type: 'one_time', subscription_price_monthly: null } as const;
+  const paid = makeListing({ pricing, is_accessible_for_free: false });
+
+  it('links to support and the acceptance summary at $3,000', async () => {
+    const title = '東京 & "Paris"';
+    document.body.innerHTML = await renderPage({ ...paid, title });
+    const contact = screen.getByRole('link', { name: 'Ask about a company purchase' });
+    const card = within(contact.closest('section')!);
+    expect(card.getByRole('heading', { name: 'Buying for a company?' })).toBeTruthy();
+    expect(contact.getAttribute('href')).toBe(
+      'mailto:support@ai.market?subject=Company%20purchase%3A%20%E6%9D%B1%E4%BA%AC%20%26%20%22Paris%22&body=https%3A%2F%2Fai.market%2Flistings%2Ftest-dataset',
+    );
+    expect(card.getByRole('link', { name: 'How acceptance and disputes work' }).getAttribute('href'))
+      .toBe('/legal/acceptance-and-disputes');
+    document.body.innerHTML = '';
+  });
+
+  it.each([
+    ['$2,999.99', { pricing: { ...pricing, price: 2999.99 } }],
+    ['free', { pricing: { ...pricing, price: 0 } }],
+    ['free access', { is_accessible_for_free: true }],
+    ['a free flag', { free: true }],
+    ['a hold', { purchase_hold_reason: 'workspace_sales_paused' }],
+    ['pending terms', { license_status: 'pending_seller_terms' }],
+    ['a generated sample', { generated_sample: { label: 'SAMPLE', display_only: true } }],
+    ['a reference', { fulfillment_type: 'reference' }],
+    ['a public reference', { purchase_hold_reason: 'public_source_reference' }],
+    ['a non-purchasable listing', { purchasable: false }],
+    ['an unavailable listing', { availability: 'unavailable' }],
+    ['buyer approval', { buyer_approval_required: true }],
+    ['an unverified licence', { license: { code: 'standard' } }],
+    ['another currency', { pricing: { ...pricing, currency: 'EUR' } }],
+    ['a subscription', { pricing: { ...pricing, pricing_type: 'subscription' } }],
+    ['mixed pricing', { pricing: { ...pricing, pricing_type: 'both' } }],
+  ])('omits the block for %s', async (_, overrides) => {
+    const html = await renderPage({ ...paid, ...overrides } as ListingWithSamples);
+    expect(html).not.toContain('Buying for a company?');
+    expect(html).not.toContain('mailto:support@ai.market');
+    expect(html).not.toContain('/legal/acceptance-and-disputes');
+  });
+});
+
 describe('provenance on a buyer listing', () => {
   const names = ['Overview', 'Schema & samples', 'Licence', 'Provenance & Rights'];
   const listing = makeListing({

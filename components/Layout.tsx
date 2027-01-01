@@ -52,6 +52,7 @@ const footerLinkSections = [
     title: 'Legal',
     links: [
       { label: 'Terms', href: '/legal/terms' },
+      { label: 'Acceptance and disputes', href: '/legal/acceptance-and-disputes' },
       { label: 'Standard Data Licence', href: STANDARD_DATA_LICENCE_PATH },
       { label: 'Marketplace Listing Covenant', href: MARKETPLACE_LISTING_COVENANT_PATH },
       { label: 'Privacy Notice', href: '/legal/privacy' },
