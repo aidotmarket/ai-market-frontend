@@ -1,6 +1,6 @@
 import publicSchema from '@/public/schemas/provenance-card-public.v1.json';
 
-// Only the public v1 schema's keywords are supported. The schema bytes are pinned in tests.
+// Only the v1 schemas' structural keywords are supported. Seller cross-field checks run separately.
 type Rule = {
   type?: string | string[];
   const?: string;
@@ -33,7 +33,7 @@ function validFormat(value: string, format: string) {
   return false;
 }
 
-function matches(rule: Rule, value: unknown): boolean {
+export function matchesProvenanceFields(rule: Rule, value: unknown): boolean {
   if (rule.const !== undefined) return value === rule.const;
   if (rule.enum) return rule.enum.some(item => item === value);
   if (value === null) return Array.isArray(rule.type) && rule.type.includes('null');
@@ -42,12 +42,12 @@ function matches(rule: Rule, value: unknown): boolean {
     case 'object': {
       if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
       const fields = rule.properties!;
-      return rule.required!.every(key => Object.hasOwn(value, key)) &&
-        Object.entries(value).every(([key, item]) => Object.hasOwn(fields, key) && matches(fields[key], item));
+      return (rule.required ?? []).every(key => Object.hasOwn(value, key)) &&
+        Object.entries(value).every(([key, item]) => Object.hasOwn(fields, key) && matchesProvenanceFields(fields[key], item));
     }
     case 'array':
       return Array.isArray(value) && value.length <= (rule.maxItems ?? Infinity) &&
-        value.every(item => matches(rule.items!, item));
+        value.every(item => matchesProvenanceFields(rule.items!, item));
     case 'integer':
       return typeof value === 'number' && Number.isInteger(value) &&
         value >= rule.minimum! && value <= rule.maximum!;
@@ -119,5 +119,5 @@ export interface ProvenanceCard {
 
 export function readProvenanceCard(listing: { provenance_card?: unknown }): ProvenanceCard | null {
   const card = listing.provenance_card;
-  return matches(publicSchema, card) ? card as ProvenanceCard : null;
+  return matchesProvenanceFields(publicSchema, card) ? card as ProvenanceCard : null;
 }

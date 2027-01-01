@@ -12,6 +12,7 @@ import SellerBatchReview from '@/components/SellerBatchReview';
 import SellerOperationReceipt from '@/components/SellerOperationReceipt';
 import { isSellerBatchSummary, isSellerSingleSummary } from '@/lib/seller-batch';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
+import PendingProvenance from '@/components/seller/provenance/PendingProvenance';
 
 function Terms({ value }: { value: unknown }) {
   if (Array.isArray(value)) return <ol className="space-y-2">{value.map((item, index) => <li key={index}><Terms value={item} /></li>)}</ol>;
@@ -180,7 +181,9 @@ export default function PendingActionReview() {
             <div><dt className="font-medium">What confirming will do</dt><dd className="whitespace-pre-wrap">{typeof data.summary.effect === 'string' ? data.summary.effect : 'Unavailable'}</dd></div>
           </dl>
           <h2 className="text-lg font-semibold">Binding terms</h2>
-          <Terms value={data.summary.binding_terms ?? 'Unavailable'} />
+          <PendingProvenance summary={data.summary}>
+            <Terms value={data.summary.binding_terms ?? 'Unavailable'} />
+          </PendingProvenance>
           {safeLicenseUrl(data.summary.license_url) && <p><a href={data.summary.license_url} target="_blank" rel="noopener noreferrer" className="font-medium text-[#3F51B5] underline">
             {typeof data.summary.license_name === 'string' ? data.summary.license_name : 'Licence'}{typeof data.summary.license_version === 'string' ? ` (version ${data.summary.license_version})` : ''} — Read licence terms
           </a></p>}

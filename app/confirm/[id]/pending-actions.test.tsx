@@ -14,6 +14,9 @@ vi.mock('@/api/pending-actions', async (importOriginal) => ({ ...await importOri
 import PendingActionPage from './page';
 import type { PendingAction } from '@/api/pending-actions';
 import type { User } from '@/types';
+import { card, target } from '@/tests/sellerProvenanceFixture';
+import { copy } from '@/components/seller/provenance/copy';
+import { safetyKeys } from '@/api/sellerProvenance';
 // Produced by cea28992's build_review_summary and validated by its schema,
 // using its registered action copy and input models with synthetic locked facts.
 import backendSummaries from '@/tests/fixtures/pending-action-review-cea28992.json';
@@ -32,6 +35,21 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 const review = async () => { render(<PendingActionPage />); await screen.findByRole('button', { name: 'Confirm' }); };
 const noDecisions = () => { expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull(); expect(screen.queryByRole('button', { name: 'Decline' })).toBeNull(); };
 
+it('shows the entire provenance request and uses the existing pending action decision', async () => {
+  const summary = { ...action.summary, action: 'provenance.request_confirm', binding_terms: { card: JSON.stringify(card) } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  await review();
+  for (const key of safetyKeys) expect(screen.getByText(copy[key][0])).toBeTruthy();
+  expect(screen.getByText(target.draft_id)).toBeTruthy();
+  expect(screen.getByText('ES')).toBeTruthy();
+  expect(screen.getByText(copy.confirmed_export_lawful[0])).toBeTruthy();
+  expect(screen.getByText(card.rights_evidence_ref!)).toBeTruthy();
+  expect(screen.getByText(card.seller_notes!)).toBeTruthy();
+  expect(screen.getByText('gpt, claude, gemini, llama')).toBeTruthy();
+  expect(mocks.decide).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+  expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'confirm', action.summary_hash);
+});
 it('loads without decision controls or automatic writes', () => {
   mocks.get.mockReturnValue(new Promise(() => {})); render(<PendingActionPage />);
   expect(screen.getByRole('status').textContent).toContain('Loading'); noDecisions(); expect(mocks.decide).not.toHaveBeenCalled();
