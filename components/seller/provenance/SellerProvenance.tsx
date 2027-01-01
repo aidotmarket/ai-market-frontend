@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -67,13 +67,18 @@ export default function SellerProvenance(props: Props) {
   return <Loader key={JSON.stringify([owner, account, target])} {...props} zh={zh} />;
 }
 
-function Loader({ target, active = true, zh, ...props }: Props & { zh: boolean }) {
+function Loader({ target, active = true, zh, onDirty, ...props }: Props & { zh: boolean }) {
   const t = useText(zh);
   const [state, setState] = useState<SellerState | null>();
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   const [started, setStarted] = useState(active);
   const [initialTarget] = useState(target);
+  const dirty = useRef(false);
+  const handleDirty = useCallback((value: boolean) => {
+    dirty.current = value;
+    onDirty?.(value);
+  }, [onDirty]);
   useEffect(() => {
     if (active) setStarted(true);
   }, [active]);
@@ -82,7 +87,9 @@ function Loader({ target, active = true, zh, ...props }: Props & { zh: boolean }
     const controller = new AbortController();
     setFailed(false);
     readProvenance(initialTarget, controller.signal).then(result => {
-      if (!controller.signal.aborted) setState(result);
+      if (controller.signal.aborted) return;
+      if (result === null && dirty.current) setFailed(true);
+      else setState(result);
     }).catch(() => {
       if (!controller.signal.aborted) setFailed(true);
     });
@@ -94,7 +101,7 @@ function Loader({ target, active = true, zh, ...props }: Props & { zh: boolean }
     {failed && <p role="alert" className="text-sm text-red-800">
       {t('title')} · <span>{t('failure')}</span> <button type="button" className="underline" onClick={refresh}>{t('retry')}</button>
     </p>}
-    <Editor target={initialTarget} state={state} zh={zh} {...props} refresh={refresh} />
+    <Editor target={initialTarget} state={state} zh={zh} {...props} onDirty={handleDirty} refresh={refresh} />
   </>;
 }
 

@@ -9,7 +9,7 @@ import draftSchema from '@/public/schemas/provenance-card-draft.v1.json';
 
 export type Target =
   | { kind: 'workspace_draft'; draft_id: string }
-  | { kind: 'listing_version'; listing_id?: string; listing_version_id: string }
+  | { kind: 'listing_version'; listing_version_id: string }
   | { kind: 'legacy_listing' | 'direct_staged'; listing_id: string }
   | { kind: 'connector_preparation'; preparation_id: string };
 
@@ -84,8 +84,7 @@ const strings = (value: unknown) => Array.isArray(value) && value.every(item => 
 const nonempty = (value: unknown) => typeof value === 'string' && !!value.trim();
 
 function matchesTarget(actual: Target, target: Target) {
-  return actual.kind === target.kind && Object.entries(target).every(([key, value]) => Reflect.get(actual, key) === value) &&
-    Object.entries(actual).every(([key, value]) => value == null || Reflect.get(target, key) === value);
+  return actual.kind === target.kind && targetId(actual) === targetId(target);
 }
 
 const aiDraftSchema = {
@@ -131,7 +130,8 @@ export async function readProvenance(target: Target, signal: AbortSignal) {
     const { data } = await api.get<SellerState>(path, {
       params: { target_kind: target.kind, target_id: targetId(target) }, signal,
     });
-    return validState(data, target) ? data : null;
+    if (!validState(data, target)) throw new Error('Invalid provenance state');
+    return data;
   } catch (error) {
     if (axios.isAxiosError(error) && error.response?.status === 404) return null;
     throw error;

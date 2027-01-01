@@ -85,6 +85,41 @@ it.each([new Error('offline'), failure(503, 'unavailable'), new AxiosError('time
   },
 );
 
+it('renders nothing on a malformed first read', async () => {
+  const { readProvenance } = await vi.importActual<typeof import('@/api/sellerProvenance')>('@/api/sellerProvenance');
+  mocks.read.mockImplementation(readProvenance);
+  const get = vi.spyOn(api, 'get').mockResolvedValue({ data: {} });
+  const view = render(<SellerProvenance target={target} />);
+  await act(async () => {});
+  expect(get).toHaveBeenCalledOnce();
+  expect(view.container.innerHTML).toBe('');
+});
+
+it.each(['malformed response', '404'])('preserves unsaved answers on refresh with %s and retries', async response => {
+  const { readProvenance } = await vi.importActual<typeof import('@/api/sellerProvenance')>('@/api/sellerProvenance');
+  const get = vi.spyOn(api, 'get').mockResolvedValue({ data: { ...empty, review_status: 'waiting' } });
+  if (response === '404') get.mockRejectedValueOnce(failure(404, 'missing'));
+  else get.mockResolvedValueOnce({ data: {} });
+  await start();
+  mocks.read.mockImplementation(readProvenance);
+  fill();
+  set('seller_notes', 'Unsaved notes');
+  await preview();
+  mocks.confirm.mockRejectedValueOnce(failure(409, 'ELIGIBILITY_AMBER_REVIEW_REQUIRED'));
+  fireEvent.click(screen.getByRole('checkbox'));
+  click('confirm');
+  const retry = await screen.findByRole('button', { name: copy.retry[0] });
+  expect(retry.closest('[role="alert"]')).toBeTruthy();
+  expect(screen.getByDisplayValue('Unsaved notes')).toBeTruthy();
+  expect(leave()).toBe(false);
+  fireEvent.click(retry);
+  await screen.findByText(copy.waitingFirst[0]);
+  expect(screen.queryByText(copy.retry[0])).toBeNull();
+  expect(screen.getByDisplayValue('Unsaved notes')).toBeTruthy();
+  expect(leave()).toBe(false);
+  expect(mocks.confirm).toHaveBeenCalledOnce();
+});
+
 it('offers retry after an established read fails without repeating the write', async () => {
   await start();
   fill();

@@ -649,7 +649,7 @@ export default function EditListingPage() {
       {account && (data.status === 'published' || data.status === 'unlisted') &&
         <SellerProvenance onDirty={setProvenanceDirty} listingTitle={savedData?.title}
           legalCountry={legalIdentity?.account === account ? legalIdentity?.country : undefined} target={listingVersion
-          ? { kind: 'listing_version', listing_id: id, listing_version_id: listingVersion }
+          ? { kind: 'listing_version', listing_version_id: listingVersion }
           : { kind: 'legacy_listing', listing_id: id }} />}
 
       {/* Actions */}

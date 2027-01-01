@@ -14,7 +14,7 @@ afterEach(() => {
 
 it.each<[Target, string]>([
   [target, target.draft_id],
-  [{ kind: 'listing_version', listing_id: 'listing', listing_version_id: 'version' }, 'version'],
+  [{ kind: 'listing_version', listing_version_id: 'version' }, 'version'],
   [{ kind: 'legacy_listing', listing_id: 'listing' }, 'listing'],
 ])('queries the precise target %o', async (target, id) => {
   const get = vi.spyOn(api, 'get').mockResolvedValue({ data: empty });
@@ -42,9 +42,22 @@ it('accepts complete seller reads with draft and confirmed metadata', async () =
   expect(await readProvenance(target, new AbortController().signal)).toEqual(data);
 });
 
+it.each([null, target.draft_id])('accepts a matching version with an echoed listing ID %s', async listing_id => {
+  const version = { kind: 'listing_version', listing_version_id: assisted.draft_id } as const;
+  const data = { ...ai, latest_ai_draft: { ...ai.latest_ai_draft, target: { ...version, listing_id } } };
+  vi.spyOn(api, 'get').mockResolvedValue({ data });
+  expect(await readProvenance(version, new AbortController().signal)).toEqual(data);
+});
+
+it('rejects a different listing version', async () => {
+  const version = { kind: 'listing_version', listing_version_id: assisted.draft_id } as const;
+  const data = { ...ai, latest_ai_draft: { ...ai.latest_ai_draft, target: { ...version, listing_version_id: target.draft_id } } };
+  vi.spyOn(api, 'get').mockResolvedValue({ data });
+  await expect(readProvenance(version, new AbortController().signal)).rejects.toThrow('Invalid provenance state');
+});
+
 it.each([
   { latest_ai_draft: {} },
-  { latest_ai_draft: { ...ai.latest_ai_draft, target: { ...target, listing_id: assisted.draft_id } } },
   { latest_ai_draft: { ...ai.latest_ai_draft, missing_required_fields: [null] } },
   { latest_ai_draft: { ...ai.latest_ai_draft, target: { ...target, draft_id: assisted.draft_id } } },
   { latest_confirmed_card: { ...card, source_and_creation: {} } },
@@ -53,9 +66,9 @@ it.each([
   { platform_checked_facts: { file_hashes: [null] } },
   { model_weight_and_commercial_rights: { ai_rights_scope: {} } },
   { publication_requires_confirmation: 'false' },
-])('treats malformed seller state as unavailable %o', async invalid => {
+])('rejects malformed seller state %o', async invalid => {
   vi.spyOn(api, 'get').mockResolvedValue({ data: { ...empty, ...invalid } });
-  expect(await readProvenance(target, new AbortController().signal)).toBeNull();
+  await expect(readProvenance(target, new AbortController().signal)).rejects.toThrow('Invalid provenance state');
 });
 
 it('sends only writable fields, preserves the preview binding and takes CSRF from the current token', async () => {
