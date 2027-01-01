@@ -57,8 +57,8 @@ it('explains how to retry a refused clipboard write', async () => {
   await screen.findByText(/Allow clipboard access/);
 });
 
-it('renders nothing when the playbook endpoint returns 404', async () => {
-  vi.mocked(api.get).mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } });
+it.each([401, 403, 404])('renders nothing when the playbook endpoint returns %i', async (status) => {
+  vi.mocked(api.get).mockRejectedValueOnce({ isAxiosError: true, response: { status } });
   const { container } = render(<InstructYourAiPanel isOwner={() => true} />);
   await act(async () => {});
   expect(api.get).toHaveBeenCalledOnce();

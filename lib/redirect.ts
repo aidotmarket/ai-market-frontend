@@ -62,6 +62,7 @@ export function validateRedirect(
 
   // Must start with /
   if (!decoded.startsWith('/')) return fallback;
+  if (decoded === '/docs/seller-ai') return decoded;
   if (decoded.startsWith('/promote/') && LISTING_UUID.test(decoded.slice('/promote/'.length))) return decoded;
   if (decoded.startsWith('/agent-claims/') && agentPagesEnabled() && LISTING_UUID.test(decoded.slice('/agent-claims/'.length))) return decoded;
 
