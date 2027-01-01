@@ -52,6 +52,16 @@ function request(id: string) {
   };
 }
 
+function feedItem(listingId: string, slug: string, source = 'just_listed') {
+  return {
+    listing_id: listingId, seller_id: 'seller', slug, title: `Feed ${slug}`,
+    canonical_url: `https://ai.market/listings/${slug}`, source, slot: 1,
+    placement_id: null, price: { label: 'firm', amount: 10, currency: 'USD', on_request: false },
+  };
+}
+
+const held = ['a4d5cff6-fb1c-4906-8450-e719a5048b13', '801f3189-ba34-4397-be11-c02c9952c731'];
+
 describe('homepage listing grid', () => {
   function listing(slug: string, displayName: string | null, title: string) {
     return {
@@ -63,18 +73,57 @@ describe('homepage listing grid', () => {
     };
   }
 
-  async function featuredCardLinks(items: ListingPublicListItem[]) {
+  async function featuredCardLinks(items: ListingPublicListItem[], heading = 'New listings') {
     fetchPublicListings.mockResolvedValueOnce({ ...browseResponse, items });
-    fetchFeaturedFeed.mockResolvedValueOnce(null);
+    fetchFeaturedFeed.mockResolvedValue(null);
     fetchDataRequests.mockResolvedValueOnce({ items: [] });
     const { default: LandingPage } = await import('./page');
     render(await LandingPage());
 
     const featured = screen.getByRole('heading', { name: 'Live on the marketplace' }).closest('section')!;
+    expect(within(featured).getByText(heading)).toBeTruthy();
     return within(featured).getAllByRole('heading', { level: 3 }).map(
       (heading) => heading.closest('a')?.getAttribute('href'),
     );
   }
+
+  const candidates = ['one', 'two', 'three', 'four', 'five'].map((slug) => listing(slug, 'Seller', slug));
+  const newestLinks = ['/listings/one', '/listings/two', '/listings/three', '/listings/four'];
+
+  it('shows New listings for an empty feed', async () => {
+    fetchFeaturedFeed.mockResolvedValueOnce({ items: [] });
+    expect(await featuredCardLinks(candidates)).toEqual(newestLinks);
+  });
+
+  it('keeps the newest cards and labels cold starts as Just listed', async () => {
+    fetchFeaturedFeed.mockResolvedValueOnce({ items: [feedItem('five', 'five', 'cold_start')] });
+    expect(await featuredCardLinks(candidates)).toEqual(newestLinks);
+    expect(screen.getByText('Just listed')).toBeTruthy();
+  });
+
+  it('keeps the newest cards when the feed fails', async () => {
+    fetchFeaturedFeed.mockRejectedValueOnce(new Error('Feed unavailable'));
+    expect(await featuredCardLinks(candidates)).toEqual(newestLinks);
+  });
+
+  it('shows a matching curated listing first and labels the grid and ticker Featured', async () => {
+    fetchFeaturedFeed.mockResolvedValueOnce({ items: [feedItem('five', 'feed-slug', 'curated')] });
+    expect(await featuredCardLinks(candidates, 'Featured')).toEqual([
+      '/listings/five', '/listings/one', '/listings/two', '/listings/three',
+    ]);
+    const ticker = screen.getByRole('heading', { name: 'Marketplace activity' }).closest('section')!;
+    expect(within(ticker).getByText('Featured')).toBeTruthy();
+  });
+
+  it('keeps New listings when the curated listing is outside the candidates', async () => {
+    fetchFeaturedFeed.mockResolvedValueOnce({ items: [feedItem('absent', 'absent', 'curated')] });
+    expect(await featuredCardLinks(candidates)).toEqual(newestLinks);
+  });
+
+  it('ignores a curated placement for an excluded listing', async () => {
+    fetchFeaturedFeed.mockResolvedValueOnce({ items: [feedItem(held[0], 'excluded', 'curated')] });
+    expect(await featuredCardLinks([listing(held[0], 'Seller', 'Excluded'), ...candidates])).toEqual(newestLinks);
+  });
 
   it('keeps the newest card for each publisher and title pair in response order', async () => {
     const newest = { ...listing('newest', 'Publisher A', 'Sales'), published_at: '2026-11-26T00:00:00Z' };
@@ -139,7 +188,7 @@ describe('homepage listing grid', () => {
     ]);
   });
 
-  it('keeps verified references out of Featured and fills the row after the named sellers', async () => {
+  it('keeps verified references out of the grid and fills the row after the named sellers', async () => {
     const anonymous = ['anon-1', 'anon-2', 'anon-3'].map((slug) => listing(slug, 'ai.market Seller', slug));
     const references = ['ref-1', 'ref-2', 'ref-3', 'ref-4', 'ref-5'].map((slug): ListingPublicListItem => ({
       ...listing(slug, 'European Environment Agency (EEA)', slug),
@@ -478,16 +527,6 @@ describe('homepage block order', () => {
 });
 
 describe('homepage featured holdback', () => {
-  const held = ['a4d5cff6-fb1c-4906-8450-e719a5048b13', '801f3189-ba34-4397-be11-c02c9952c731'];
-
-  function feedItem(listingId: string, slug: string) {
-    return {
-      listing_id: listingId, seller_id: 'seller', slug, title: `Feed ${slug}`,
-      canonical_url: `https://ai.market/listings/${slug}`, source: 'just_listed', slot: 1,
-      placement_id: null, price: { label: 'firm', amount: 10, currency: 'USD', on_request: false },
-    };
-  }
-
   beforeEach(() => {
     fetchDataRequests.mockResolvedValue({ items: [] });
   });

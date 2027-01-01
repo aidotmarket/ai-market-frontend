@@ -97,7 +97,7 @@ const activitySourceLabel: Record<FeaturedItem['source'], string> = {
   just_listed: 'Just listed',
   recently_sold: 'Recently sold',
   trending: 'Trending',
-  cold_start: 'Featured',
+  cold_start: 'Just listed',
 };
 
 function interleaveFeaturedItems(items: FeaturedItem[]) {
@@ -240,7 +240,7 @@ export default async function LandingPage() {
         per_page: FEATURED_CANDIDATES,
         sort: 'newest',
       }),
-      fetchFeaturedFeed(),
+      fetchFeaturedFeed().catch(() => null),
       fetchDataRequests({ per_page: 3 }).catch(() => null),
     ]);
   const seenFeaturedPairs = new Set<string>();
@@ -257,16 +257,19 @@ export default async function LandingPage() {
     seenFeaturedPairs.add(pair);
     return true;
   });
-  const isHouseListing = (listing: (typeof featuredCandidates)[number]) =>
-    listing.publisher?.display_name?.trim() === HOUSE_PUBLISHER_NAME;
-  // Response order is newest first; a stable partition keeps it within each group.
-  const featuredListings = [
-    ...featuredCandidates.filter((listing) => !isHouseListing(listing)),
-    ...featuredCandidates.filter(isHouseListing),
-  ].slice(0, FEATURED_CARDS);
-  const catalogHasListings = (listingsData?.items ?? []).length > 0;
   const feedItems = featuredFeed?.items ?? [];
   const activityItems = feedItems.filter((item) => !FEATURED_EXCLUDED_LISTING_IDS.has(item.listing_id));
+  const curatedIds = new Set(activityItems.filter((item) => item.source === 'curated').map((item) => item.listing_id));
+  const cardPriority = (listing: (typeof featuredCandidates)[number]) => {
+    if (curatedIds.has(listing.id)) return 0;
+    return listing.publisher?.display_name?.trim() === HOUSE_PUBLISHER_NAME ? 2 : 1;
+  };
+  // Stable sorting preserves newest first within each group.
+  const featuredListings = featuredCandidates
+    .sort((a, b) => cardPriority(a) - cardPriority(b))
+    .slice(0, FEATURED_CARDS);
+  const hasCuratedCard = featuredListings.some((listing) => curatedIds.has(listing.id));
+  const catalogHasListings = (listingsData?.items ?? []).length > 0;
   // The ItemList describes the whole feed; publish it only when nothing was held back.
   const activityItemList = activityItems.length === feedItems.length ? featuredFeed?.item_list ?? null : null;
   const buyerRequests: DataRequestListItem[] = Array.isArray(requestData)
@@ -326,7 +329,9 @@ export default async function LandingPage() {
           <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
             <div className="flex items-end justify-between flex-wrap gap-4">
               <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-[#3F51B5]">Featured</p>
+                <p className="text-xs font-bold uppercase tracking-wider text-[#3F51B5]">
+                  {hasCuratedCard ? 'Featured' : 'New listings'}
+                </p>
                 <h2 className="mt-2 text-3xl font-extrabold tracking-tight text-[#1A1A1A] sm:text-4xl">
                   Live on the marketplace
                 </h2>
