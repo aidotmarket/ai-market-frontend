@@ -650,6 +650,8 @@ it.each(['pending', 'closed'])('reopens the fresh %s thread with the unsent repl
   expect(writes()).toHaveLength(0);
 });
 
+const missingReply = 'Your reply text is no longer shown here. Open the question to see whether a reply was sent.';
+
 it('announces a discarded draft when the refreshed first page omits its thread', async () => {
   const input = await open();
   fireEvent.change(input, { target: { value: 'Private draft' } });
@@ -659,8 +661,26 @@ it('announces a discarded draft when the refreshed first page omits its thread',
   await screen.findByText('View question');
   expect(screen.queryByText('Question history')).toBeNull();
   expect(document.body.textContent).not.toContain('Private draft');
-  expect(screen.getByText('We couldn’t keep your unsent reply.').getAttribute('role')).toBe('status');
+  expect(screen.getByText(missingReply).getAttribute('role')).toBe('status');
   expect(fetch).toHaveBeenCalledTimes(5);
+});
+
+it('shows a neutral notice when refresh during a send omits the thread from the first page', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Yes.' } });
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  click('Send reply');
+  expect(writes()).toHaveLength(1);
+  respond({ opt_in: true });
+  respond({ ...inbox, has_more: true, threads: [{ ...item, thread_id: receipt.message_id }] });
+  await act(() => refreshWith(nextSession));
+  await screen.findByText('View question');
+  expect(screen.getByRole('alert').textContent).toContain(missingReply);
+  expect(document.body.textContent).not.toMatch(/\bunsent\b/i);
+  await act(async () => finish(Response.json(receipt)));
+  expect(screen.getByRole('alert').textContent).toContain(missingReply);
+  expect(document.body.textContent).not.toMatch(/\bunsent\b/i);
 });
 
 it.each([true, false])('checks fresh history after refresh during a send (arrived: %s)', async arrived => {
