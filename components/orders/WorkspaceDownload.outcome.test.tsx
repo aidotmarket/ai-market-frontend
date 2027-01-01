@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
-import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
+import {locks} from 'node:worker_threads';
+import * as React from 'react';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import type {WorkspaceOutcomeReport} from '@/api/sellerWorkspaceDownload';
 const stream=vi.hoisted(() => vi.fn());
@@ -16,12 +18,12 @@ const bundle=(session=SESSION)=>({delivery_type:'workspace_direct' as const,sess
 const returnedFile=()=>({filename:'retail.csv',size:3,url:'https://synthetic.s3.eu-west-1.amazonaws.com/file?X-Amz-SignedHeaders=host%3Bif-match',headers:{'If-Match':'"e"'},expires_at:new Date(Date.now()+60000).toISOString()});
 const given:WorkspaceOutcomeReport={state:'recorded',result:{outcome:'failed',counted:false,slot_returned:true,downloads_remaining:3,code:null}};
 const limit:WorkspaceOutcomeReport={state:'recorded',result:{outcome:'failed',counted:true,slot_returned:false,downloads_remaining:0,code:'FAILED_DOWNLOAD_RETURN_LIMIT_REACHED'}};
-const kept:WorkspaceOutcomeReport={state:'recorded',result:{outcome:'completed',counted:true,slot_returned:false,downloads_remaining:2,code:null}};
+const kept={state:'recorded',result:{outcome:'completed',counted:true,slot_returned:false,downloads_remaining:2,code:null}} as const;
 const folder=() => Object.defineProperty(window,'showDirectoryPicker',{value:vi.fn(async () => ({})),configurable:true});
 const note=() => document.querySelector('[data-download-count-note]');
 const click=() => fireEvent.click(screen.getByRole('button',{name:/Choose folder and download|Download files/}));
 beforeEach(() => {localStorage.clear();outcome.mockResolvedValue({state:'later'});});
-afterEach(async () => {cleanup();await act(async () => {});localStorage.clear();Reflect.deleteProperty(window,'showDirectoryPicker');vi.unstubAllGlobals();vi.restoreAllMocks();vi.resetAllMocks();});
+afterEach(async () => {cleanup();await act(async () => {});vi.restoreAllMocks();localStorage.clear();Reflect.deleteProperty(window,'showDirectoryPicker');vi.unstubAllGlobals();vi.resetAllMocks();});
 
 describe('reporting the outcome of a download',() => {
   it("sends 'completed' only after every file is written, and keeps today's success text",async () => {
@@ -611,8 +613,7 @@ describe('a reload while the server books the try',() => {
       await waitFor(() => expect(released.filter(name => name.startsWith('aim-workspace-download-start:'))).toHaveLength(1));
       expect([...held]).toEqual([]);
       expect(grant).not.toHaveBeenCalled();
-      // The unsent ID stays for the next press.
-      expect(starts()).toHaveLength(1);
+      expect(starts()).toEqual([]);
     } finally { Reflect.deleteProperty(navigator,'locks'); }
   });
   it('after the grant arrived the stored ID is gone; the next start uses a new one',async () => {
@@ -655,4 +656,537 @@ describe('a reload while the server books the try',() => {
       expect(starts()).toHaveLength(1);
     }
   });
+});
+
+// A known request always returns its original session, even with no allowance left.
+const providers=['AWS','R2','alibaba_oss','tencent_cos'] as const;
+type Provider=typeof providers[number];
+function countedServer(provider:Provider,allowances=1) {
+  const sessions=new Map<string,string>();
+  const allowed_grant_host=provider==='alibaba_oss' ? 'sales.oss-cn-hongkong.aliyuncs.com'
+    : provider==='tencent_cos' ? 'sales-123.cos.ap-singapore.myqcloud.com' : undefined;
+  const grant=vi.fn(async (_order:string,_signal:AbortSignal,id?:string) => {
+    if (!id) throw new Error('Missing request ID');
+    let session=sessions.get(id);
+    if (!session) {
+      if (sessions.size>=allowances) throw {isAxiosError:true,response:{status:403}};
+      session=crypto.randomUUID();
+      sessions.set(id,session);
+    }
+    const manifest={...bundle(session),download_number:sessions.size,downloads_remaining:allowances-sessions.size};
+    return provider==='AWS' || provider==='R2' ? manifest : {...manifest,provider,allowed_grant_host};
+  });
+  const host=allowed_grant_host ?? (provider==='R2' ? 'd'.repeat(32)+'.r2.cloudflarestorage.com' : 'synthetic.s3.eu-west-1.amazonaws.com');
+  fileGrant.mockResolvedValue({...returnedFile(),url:'https://'+host+'/file?X-Amz-SignedHeaders=host%3Bif-match'});
+  outcome.mockImplementation(async (_order,_session,result) => result==='failed'
+    ? {state:'dropped',downloads_remaining:null,unconfirmed:true}
+    : {...kept,result:{...kept.result,downloads_remaining:allowances-sessions.size}});
+  const open=(Panel=WorkspaceDownload)=>render(<Panel orderId="order-1" requestGrant={grant}/>);
+  return {grant,sessions,open};
+}
+
+describe.each(providers)('%s pending start recovery',provider=>{
+  const prefix='aim.workspace-download-start.v1:order-1:';
+  const failNextPendingRead=()=>{
+    const read=Storage.prototype.getItem;
+    let failed=false;
+    vi.spyOn(Storage.prototype,'getItem').mockImplementation(function(this:Storage,key){
+      if (!failed && key.startsWith(prefix)) {
+        failed=true;
+        throw new DOMException('refused','SecurityError');
+      }
+      return read.call(this,key);
+    });
+    return ()=>failed;
+  };
+  it('keeps the booked ID through the error refresh and stops an unreadable retry',async()=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();stream.mockResolvedValue('ai-market-x');
+    const book=grant.getMockImplementation()!;
+    const failed=failNextPendingRead();
+    grant.mockImplementationOnce(async (...args)=>{
+      await book(...args);
+      throw new TypeError('Lost response');
+    });
+    open();click();
+    await screen.findByRole('alert');
+    const id=grant.mock.calls[0][2]!;
+    expect(failed()).toBe(false);
+    expect(Object.keys(localStorage)).toEqual([prefix+id]);
+    click();
+    await screen.findByRole('alert');
+    expect(failed()).toBe(true);
+    expect(grant).toHaveBeenCalledOnce();
+    expect(Object.keys(localStorage)).toEqual([prefix+id]);
+    click();
+    await screen.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    expect(grant.mock.calls[1][2]).toBe(id);
+    expect(sessions.size).toBe(1);
+  });
+  it('cancels a replacement while waiting for the order lock and retries the original ID',async()=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();stream.mockResolvedValue('ai-market-x');
+    const book=grant.getMockImplementation()!;
+    for (let press=0;press<3;press++) {
+      grant.mockImplementationOnce(async (...args)=>{
+        await book(...args);
+        throw {isAxiosError:true,response:{status:503}};
+      });
+    }
+    open();
+    for (let press=0;press<3;press++) {
+      click();
+      await screen.findByRole('alert');
+    }
+    const id=grant.mock.calls[0][2]!;
+    const original=localStorage.getItem(prefix+id);
+    let deliver!:()=>Promise<unknown>;
+    Object.defineProperty(navigator,'locks',{configurable:true,value:{
+      request:(_name:string,_options:unknown,callback:(lock:unknown)=>Promise<unknown>)=>new Promise(resolve=>{
+        deliver=async()=>{await callback({});resolve(undefined);};
+      }),
+    }});
+    try {
+      fireEvent.click(screen.getByText('Start a new download'));
+      await waitFor(()=>expect(deliver).toBeTypeOf('function'));
+      fireEvent.click(screen.getByText('Cancel download'));
+      await screen.findByText(/Download cancelled/);
+      await deliver();
+      expect(grant).toHaveBeenCalledTimes(3);
+      expect(Object.keys(localStorage)).toEqual([prefix+id]);
+      expect(localStorage.getItem(prefix+id)).toBe(original);
+    } finally {Reflect.deleteProperty(navigator,'locks');}
+    click();
+    await screen.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    expect(grant.mock.calls[3][2]).toBe(id);
+    expect(sessions.size).toBe(1);
+  });
+});
+
+describe.each(['alibaba_oss','tencent_cos'] as const)('%s counted sessions',provider=>{
+  it.each(['blocked','quota'])('continues and replaces a session held in memory when storage is %s',async failure=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    if (failure==='blocked') vi.spyOn(window,'localStorage','get').mockImplementation(()=>{throw new DOMException('blocked','SecurityError');});
+    else {
+      const write=Storage.prototype.setItem;
+      vi.spyOn(Storage.prototype,'setItem').mockImplementation(function(this:Storage,key,value){
+        if (key.startsWith('aim.workspace-download.v1:')) throw new DOMException('full','QuotaExceededError');
+        write.call(this,key,value);
+      });
+    }
+    folder();
+    stream.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed again')).mockResolvedValue('ai-market-x');
+    open();
+    click();
+    fireEvent.click(await screen.findByText('Continue download'));
+    await waitFor(()=>expect(outcome).toHaveBeenCalledTimes(2));
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    fireEvent.click(await screen.findByText('Start a new download'));
+    await screen.findByText('Saved 1 file in ai-market-x. 0 downloads remaining.');
+    expect(sessions.size).toBe(2);
+    await waitFor(()=>expect(screen.queryByText('Continue download')).toBeNull());
+  });
+
+  it.each(['mid-transfer','reporting failure'])('continues a session from a tab closed while %s',async phase=>{
+    const {open,grant,sessions}=countedServer(provider);
+    const requestId=crypto.randomUUID();
+    const manifest=await grant('order-1',new AbortController().signal,requestId);
+    localStorage.setItem(`aim.workspace-download.v1:order-1:${manifest.session_id}`,JSON.stringify({order_id:'order-1',session_id:manifest.session_id,
+      request_id:requestId,started:Date.now(),tries:0,outcome:phase==='mid-transfer' ? null : 'failed'}));
+    Object.defineProperty(navigator,'locks',{configurable:true,value:{
+      request:async (name:string,_options:unknown,callback:(lock:unknown)=>Promise<unknown>)=>callback({name}),
+    }});
+    try {
+      folder();
+      stream.mockResolvedValue('ai-market-x');
+      open();
+      fireEvent.click(await screen.findByText('Continue download'));
+      await screen.findByText('Saved 1 file in ai-market-x. 0 downloads remaining.');
+      expect(grant.mock.calls[1][2]).toBe(requestId);
+      expect(sessions.size).toBe(1);
+      expect(outcome.mock.calls).toEqual([['order-1',manifest.session_id,'failed',undefined,undefined,1],['order-1',manifest.session_id,'completed',undefined,undefined,1]]);
+      await waitFor(()=>expect(localStorage.length).toBe(0));
+    } finally {Reflect.deleteProperty(navigator,'locks');}
+  });
+
+  it('continues a broken transfer after reload with the last allowance already used',async()=>{
+    const {open,grant,sessions}=countedServer(provider);
+    const {streamWorkspaceDownload}=await vi.importActual<typeof import('./workspaceDownloadStream')>('./workspaceDownloadStream');
+    stream.mockImplementation(streamWorkspaceDownload);
+    const writer={write:vi.fn(),close:vi.fn(),abort:vi.fn()};
+    const directory={getDirectoryHandle:vi.fn(),getFileHandle:async()=>({createWritable:async()=>writer})};
+    directory.getDirectoryHandle.mockResolvedValue(directory);
+    Object.defineProperty(window,'showDirectoryPicker',{value:async()=>directory,configurable:true});
+    const broken=new ReadableStream<Uint8Array>({
+      start(controller) {controller.enqueue(new Uint8Array([1]));},
+      pull(controller) {controller.error(new TypeError('Failed to fetch'));},
+    });
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(new Response(broken)).mockResolvedValueOnce(new Response(new Uint8Array([1,2,3]))));
+    const view=open();
+    click();
+    await screen.findByText(/without using another download/);
+    const session=sessions.get(grant.mock.calls[0][2]!)!;
+    expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',session,'failed',undefined,0,1);
+    expect(JSON.parse(localStorage.getItem(`aim.workspace-download.v1:order-1:${session}`)!)).toMatchObject({request_id:grant.mock.calls[0][2],unconfirmed:true});
+    expect(localStorage.length).toBe(1);
+    view.unmount();
+    open();
+    fireEvent.click(await screen.findByText('Continue download'));
+    await screen.findByText(/Saved 1 file in ai-market-.* 0 downloads remaining/);
+    expect(writer.abort).toHaveBeenCalledOnce();
+    expect(writer.close).toHaveBeenCalledOnce();
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    expect(fileGrant.mock.calls.map(call=>call[1])).toEqual([session,session]);
+    expect(sessions.size).toBe(1);
+    expect(outcome.mock.calls).toEqual([['order-1',session,'failed',undefined,0,1],['order-1',session,'completed',undefined,undefined,1]]);
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+  });
+
+  it.each(['Yes','Continue download'])('keeps the browser question after No and accepts %s',async action=>{
+    const {open,grant,sessions}=countedServer(provider);
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(new Uint8Array([1,2,3]))));
+    vi.stubGlobal('URL',class extends URL {
+      static createObjectURL(){ return 'blob:synthetic'; }
+      static revokeObjectURL(){}
+    });
+    vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+    const view=open();
+    click();
+    fireEvent.click(await screen.findByText('No, something is missing'));
+    await screen.findByText(/without using another download/);
+    expect(screen.getByText('Did all files arrive?')).toBeTruthy();
+    const session=sessions.get(grant.mock.calls[0][2]!)!;
+    expect(screen.getByRole('link',{name:'Contact support'})).toBeTruthy();
+    if (action==='Yes') {view.unmount();open();}
+    fireEvent.click(await screen.findByText(action));
+    if (action==='Continue download') {
+      fireEvent.click(await screen.findByText('Yes'));
+      expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+      expect(fileGrant.mock.calls.map(call=>call[1])).toEqual([session,session]);
+    }
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+    expect(outcome.mock.calls).toEqual([['order-1',session,'failed',undefined,0],['order-1',session,'completed']]);
+    expect(sessions.size).toBe(1);
+  });
+
+  it.each([409,503])('offers an explicit new start after a refused or expired session (%s)',async status=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();
+    stream.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue('ai-market-x');
+    const view=open();
+    click();
+    const resume=await screen.findByText('Continue download');
+    grant.mockRejectedValueOnce({isAxiosError:true,response:{status}});
+    fireEvent.click(resume);
+    await screen.findByText(/A new download will count against your limit/);
+    expect(screen.getByRole<HTMLButtonElement>('button',{name:'Continue download'}).disabled).toBe(false);
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    expect(sessions.size).toBe(1);
+    view.unmount();
+    open();
+    fireEvent.click(await screen.findByText('Start a new download'));
+    await screen.findByText('Saved 1 file in ai-market-x. 0 downloads remaining.');
+    expect(grant.mock.calls[2][2]).not.toBe(grant.mock.calls[0][2]);
+    expect(sessions.size).toBe(2);
+    expect(outcome).toHaveBeenLastCalledWith('order-1',sessions.get(grant.mock.calls[2][2]!),'completed',undefined,undefined,1);
+  });
+
+  it('keeps the previous session and retries the chosen new ID if the new response is lost',async()=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();
+    stream.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue('ai-market-x');
+    const view=open();
+    click();
+    const resume=await screen.findByText('Continue download');
+    grant.mockRejectedValueOnce({isAxiosError:true,response:{status:503}});
+    fireEvent.click(resume);
+    await screen.findByRole('alert');
+    const newStart=await screen.findByText('Start a new download');
+    const book=grant.getMockImplementation()!;
+    grant.mockImplementationOnce(async (...args)=>{await book(...args);throw new TypeError('Lost response');});
+    fireEvent.click(newStart);
+    await screen.findByRole('alert');
+    expect(localStorage.getItem(`aim.workspace-download.v1:order-1:${sessions.get(grant.mock.calls[0][2]!)}`)).not.toBeNull();
+    view.unmount();
+    open();
+    click();
+    await screen.findByText('Saved 1 file in ai-market-x. 0 downloads remaining.');
+    expect(grant.mock.calls[3][2]).toBe(grant.mock.calls[2][2]);
+    expect(sessions.size).toBe(2);
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+  });
+
+  it.each(['immediately','after reload'])('continues the last allowance %s after a file 503 and a refused replacement',async when=>{
+    const {open,grant,sessions}=countedServer(provider);
+    folder();
+    fileGrant.mockRejectedValueOnce({isAxiosError:true,response:{status:503}});
+    stream.mockImplementationOnce(async (manifest,_folder,_signal,_progress,load)=>{
+      await load(manifest.files[0]);
+      return 'ai-market-x';
+    }).mockResolvedValue('ai-market-x');
+    const view=open();
+    click();
+    await screen.findByText('Continue download');
+    expect(screen.getByText(/A new download will count against your limit/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Start a new download'));
+    await screen.findByText(/A new download could not start/);
+    const original=grant.mock.calls[0][2]!;
+    expect(grant.mock.calls[1][2]).not.toBe(original);
+    expect(Object.keys(localStorage)).toEqual([`aim.workspace-download.v1:order-1:${sessions.get(original)}`]);
+    if (when==='after reload') {view.unmount();open();}
+    fireEvent.click(await screen.findByText('Continue download'));
+    await screen.findByText('Saved 1 file in ai-market-x. 0 downloads remaining.');
+    expect(grant.mock.calls[2][2]).toBe(original);
+    expect(sessions.size).toBe(1);
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+  });
+
+  it.each([404,429,503])('handles a replacement start answered with %s',async status=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();
+    stream.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue('ai-market-x');
+    const view=open();
+    click();
+    await screen.findByText('Continue download');
+    grant.mockRejectedValueOnce({isAxiosError:true,response:{status}});
+    fireEvent.click(screen.getByText('Start a new download'));
+    await screen.findByRole('alert');
+    view.unmount();
+    open();
+    if (status===404) fireEvent.click(await screen.findByText('Continue download'));
+    else {
+      expect(screen.queryByText('Continue download')).toBeNull();
+      click();
+    }
+    await screen.findByText(/Saved 1 file/);
+    expect(grant.mock.calls[2][2]).toBe(grant.mock.calls[status===404 ? 0 : 1][2]);
+    expect(sessions.size).toBe(status===404 ? 1 : 2);
+  });
+
+  it.each(['Continue download','Start a new download'])('allows %s after a finally refused answer',async action=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    vi.stubGlobal('fetch',vi.fn(async()=>new Response(new Uint8Array([1,2,3]))));
+    vi.stubGlobal('URL',class extends URL {
+      static createObjectURL(){ return 'blob:synthetic'; }
+      static revokeObjectURL(){}
+    });
+    vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+    outcome.mockResolvedValueOnce({state:'dropped',downloads_remaining:null});
+    open();
+    click();
+    fireEvent.click(await screen.findByText('Yes'));
+    await screen.findByText('Your answer could not be recorded.');
+    expect(screen.queryByText('Did all files arrive?')).toBeNull();
+    expect(document.querySelector('[data-download-blocked]')).toBeNull();
+    folder();
+    stream.mockResolvedValue('ai-market-x');
+    fireEvent.click(screen.getByText(action));
+    await screen.findByText(/Saved 1 file/);
+    expect(sessions.size).toBe(action==='Continue download' ? 1 : 2);
+    expect(outcome).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('two tabs with shared storage and Web Locks',()=>{
+  async function tabs(provider:Provider='alibaba_oss') {
+    Object.defineProperty(navigator,'locks',{configurable:true,value:locks});
+    folder();
+    const server=countedServer(provider,2);
+    // Each tab loads a separate tracker and component, sharing only the
+    // browser services, server and React renderer.
+    vi.doMock('react',()=>React);
+    vi.resetModules();
+    const first=server.open((await import('./WorkspaceDownload')).default);
+    vi.resetModules();
+    const second=server.open((await import('./WorkspaceDownload')).default);
+    return {...server,a:within(first.container),b:within(second.container),leave:first.unmount};
+  }
+  afterEach(()=>{
+    Reflect.deleteProperty(navigator,'locks');
+    vi.doUnmock('react');
+  });
+
+  const button={name:'Choose folder and download'};
+  it.each(providers)('%s keeps a retry bound to the ID that another tab finishes during the picker',async provider=>{
+    const {a,b,grant,sessions}=await tabs(provider);
+    const book=grant.getMockImplementation()!;
+    grant.mockImplementationOnce(async (...args)=>{await book(...args);throw new TypeError('Lost response');});
+    stream.mockResolvedValue('ai-market-x');
+    fireEvent.click(a.getByRole('button',button));
+    await a.findByRole('alert');
+    let choose!:()=>void;
+    Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:vi.fn()
+      .mockImplementationOnce(()=>new Promise<void>(resolve=>{choose=resolve;})).mockResolvedValue({})});
+    fireEvent.click(a.getByRole('button',button));
+    expect(choose).toBeTypeOf('function');
+    fireEvent.click(b.getByRole('button',button));
+    await b.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+    await act(async()=>choose());
+    await a.findByText(/no longer available to continue/);
+    expect(a.getByText('Start a new download')).toBeTruthy();
+    expect(grant).toHaveBeenCalledTimes(2);
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    expect(sessions.size).toBe(1);
+    expect(stream).toHaveBeenCalledOnce();
+  });
+
+  it.each(providers)('%s releases a start on Cancel while authentication waits and ignores its late grant',async provider=>{
+    const {a,b,grant,sessions}=await tabs(provider);
+    const book=grant.getMockImplementation()!;
+    let refresh!:()=>void;
+    grant.mockImplementationOnce(async (...args)=>{
+      const manifest=await book(...args);
+      await new Promise<void>(resolve=>{refresh=resolve;});
+      return manifest;
+    });
+    stream.mockResolvedValue('ai-market-x');
+    fireEvent.click(a.getByRole('button',button));
+    await waitFor(()=>expect(refresh).toBeTypeOf('function'));
+    fireEvent.click(a.getByText('Cancel download'));
+    await a.findByText(/Download cancelled/);
+    expect(grant.mock.calls[0][1].aborted).toBe(true);
+    fireEvent.click(b.getByRole('button',button));
+    await b.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    expect(grant).toHaveBeenCalledTimes(2);
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    expect(sessions.size).toBe(1);
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+    // A later press in A is already waiting on a different ID when refresh ends.
+    grant.mockImplementationOnce(()=>new Promise<never>(()=>{}));
+    fireEvent.click(a.getByRole('button',button));
+    await waitFor(()=>expect(grant).toHaveBeenCalledTimes(3));
+    const pending=Object.keys(localStorage);
+    expect(pending).toEqual([`aim.workspace-download-start.v1:order-1:${grant.mock.calls[2][2]}`]);
+    await act(async()=>refresh());
+    expect(stream).toHaveBeenCalledOnce();
+    expect(outcome).toHaveBeenCalledOnce();
+    expect(Object.keys(localStorage)).toEqual(pending);
+    expect(a.getByText('Cancel download')).toBeTruthy();
+    expect((await locks.query()).held).toContainEqual(expect.objectContaining({name:'aim-workspace-download-start:order-1'}));
+    fireEvent.click(a.getByText('Cancel download'));
+    await a.findByText(/Download cancelled/);
+  });
+
+  it('leaving during a hanging start frees the lock before the old response arrives',async()=>{
+    const {a,b,leave,grant,sessions}=await tabs();
+    const book=grant.getMockImplementation()!;
+    let respond!:()=>void;
+    grant.mockImplementationOnce(async (...args)=>{
+      const manifest=await book(...args);
+      await new Promise<void>(resolve=>{respond=resolve;});
+      return manifest;
+    });
+    stream.mockResolvedValue('ai-market-x');
+    fireEvent.click(a.getByRole('button',button));
+    await waitFor(()=>expect(respond).toBeTypeOf('function'));
+    leave();
+    fireEvent.click(b.getByRole('button',button));
+    await b.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    await act(async()=>respond());
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    expect(sessions.size).toBe(1);
+    expect(outcome).toHaveBeenCalledOnce();
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('sends one start while the first tab is waiting for its manifest',async()=>{
+    const {a,b,grant,sessions}=await tabs();
+    const book=grant.getMockImplementation()!;
+    let respond!:()=>void;
+    grant.mockImplementationOnce(async (...args)=>{
+      const manifest=await book(...args);
+      await new Promise<void>(resolve=>{respond=resolve;});
+      return manifest;
+    });
+    stream.mockResolvedValue('ai-market-x');
+    fireEvent.click(a.getByRole('button',{name:'Choose folder and download'}));
+    await waitFor(()=>expect(respond).toBeTypeOf('function'));
+    fireEvent.click(b.getByRole('button',{name:'Choose folder and download'}));
+    await b.findByText('Download already in progress');
+    expect(grant).toHaveBeenCalledOnce();
+    expect(sessions.size).toBe(1);
+    expect(outcome).not.toHaveBeenCalled();
+    respond();
+    await a.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+  });
+
+  it('refreshes a stale Continue action and waits for an explicit new start',async()=>{
+    const {a,b,grant,sessions}=await tabs();
+    stream.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue('ai-market-x');
+    fireEvent.click(a.getByRole('button',{name:'Choose folder and download'}));
+    await a.findByText('Continue download');
+    const key=Object.keys(localStorage)[0];
+    act(()=>{window.dispatchEvent(new StorageEvent('storage',{key,newValue:localStorage.getItem(key)}));});
+    const stale=await b.findByText('Continue download');
+    fireEvent.click(a.getByText('Continue download'));
+    await a.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    await waitFor(()=>expect(localStorage.length).toBe(0));
+    // The click wins the race against delivery of the removal event.
+    fireEvent.click(stale);
+    await b.findByText(/no longer available to continue/);
+    expect(grant).toHaveBeenCalledTimes(2);
+    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
+    expect(sessions.size).toBe(1);
+    expect(outcome).toHaveBeenCalledTimes(2);
+    fireEvent.click(b.getByText('Start a new download'));
+    await b.findByText('Saved 1 file in ai-market-x. 0 downloads remaining.');
+    expect(sessions.size).toBe(2);
+  });
+});
+
+it.each(['AWS','R2'])('keeps the legacy %s record shape and uses a new ID after a returned download',async provider=>{
+  folder();
+  const grant=vi.fn(async (_order:string,_signal:AbortSignal,_id?:string)=>bundle());
+  const url=provider==='AWS' ? returnedFile().url :
+    'https://'+'d'.repeat(32)+'.r2.cloudflarestorage.com/bucket/file?X-Amz-SignedHeaders=host%3Bif-match';
+  fileGrant.mockResolvedValue({...returnedFile(),url});
+  stream.mockImplementationOnce(async (manifest,_folder,_signal,_progress,load) => {
+    await load(manifest.files[0]);
+    throw new TypeError('Failed to fetch');
+  }).mockResolvedValue('ai-market-x');
+  outcome.mockResolvedValueOnce({state:'later'}).mockResolvedValueOnce(given).mockResolvedValueOnce(kept);
+  render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+  click();
+  await screen.findByRole('alert');
+  expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual({order_id:'order-1',session_id:SESSION,started:expect.any(Number),tries:0,outcome:'failed'});
+  click();
+  await screen.findByText('Saved 1 file in ai-market-x. 2 downloads remaining.');
+  expect(grant.mock.calls[1][2]).not.toBe(grant.mock.calls[0][2]);
+  expect(outcome.mock.calls).toEqual([['order-1',SESSION,'failed'],['order-1',SESSION,'failed'],['order-1',SESSION,'completed']]);
+});
+
+it('reports the failed file and offers support when loss cannot be confirmed',async()=>{
+  const manifest={...bundle(),provider:'alibaba_oss' as const,allowed_grant_host:'sales.oss-cn-hongkong.aliyuncs.com'};
+  outcome.mockResolvedValue({state:'dropped',downloads_remaining:null,unconfirmed:true});
+  fileGrant.mockRejectedValue({isAxiosError:true,response:{status:409,data:{detail:{code:'DOWNLOAD_FILE_ATTEMPTS_EXHAUSTED'}}}});
+  render(<WorkspaceDownload orderId="order-1" requestGrant={async()=>manifest}/>);
+  click();
+  expect((await screen.findByRole('link',{name:'Contact support'})).getAttribute('href')).toBe('/support');
+  expect(screen.getByRole('alert').textContent).toContain('download link limit');
+  expect(screen.getByText(/A new download will count against your limit/)).toBeTruthy();
+  expect(screen.getByRole('button',{name:'Start a new download'})).toBeTruthy();
+  expect(note()).toBeNull();
+  expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'failed',undefined,0,1);
+  expect(fileGrant).toHaveBeenCalledOnce();
+});
+
+it('checks the file the buyer identifies after a browser save',async()=>{
+  const manifest={...bundle(),provider:'tencent_cos' as const,allowed_grant_host:'sales-123.cos.ap-singapore.myqcloud.com'};
+  manifest.files.push({index:1,filename:'another.csv',size:3});
+  fileGrant.mockImplementation(async (_order,_session,index)=>({...returnedFile(),url:'https://'+manifest.allowed_grant_host+'/file?X-Amz-SignedHeaders=host%3Bif-match',filename:manifest.files[index].filename}));
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(new Uint8Array([1,2,3]))));
+  vi.stubGlobal('URL',class extends URL {
+    static createObjectURL(){ return 'blob:synthetic'; }
+    static revokeObjectURL(){}
+  });
+  vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+  outcome.mockResolvedValue(given);
+  render(<WorkspaceDownload orderId="order-1" requestGrant={async()=>manifest}/>);
+  click();
+  fireEvent.change(await screen.findByRole('spinbutton'),{target:{value:'2'}});
+  fireEvent.click(screen.getByText('No, something is missing'));
+  await waitFor(()=>expect(note()?.textContent).toContain('did not count'));
+  expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'failed',undefined,1);
 });

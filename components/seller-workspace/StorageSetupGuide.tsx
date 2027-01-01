@@ -2,8 +2,9 @@
 
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
+import {storageProfiles, type StorageConnector} from '@/lib/workspaceStorage';
 
-export type StorageProvider = 'aws' | 'r2';
+export type StorageProvider = 'aws' | 'r2' | StorageConnector;
 const steps = ['Your account', 'Create storage', 'Add your files', 'Connect to ai.market'];
 const awsBrowserDownloads = JSON.stringify([{
   AllowedOrigins: ['https://ai.market'],
@@ -11,7 +12,32 @@ const awsBrowserDownloads = JSON.stringify([{
   AllowedHeaders: ['If-Match'],
   MaxAgeSeconds: 300,
 }], null, 2);
+const browserDownloads = `<CORSRule>
+  <AllowedOrigin>https://ai.market</AllowedOrigin>
+  <AllowedMethod>GET</AllowedMethod>
+  <AllowedHeader>If-Match</AllowedHeader>
+  <ExposeHeader>ETag</ExposeHeader>
+</CORSRule>`;
+
+function connectorGuide(provider: StorageConnector) {
+  const profile = storageProfiles[provider];
+  const oss = provider === 'alibaba_oss';
+  const consoleUrl = oss ? 'https://home.console.alibabacloud.com/' : 'https://console.tencentcloud.com/cos';
+  return {
+    ...profile, console: consoleUrl, start: consoleUrl, docs: profile.policy,
+    account: (oss ? 'Use the UID of your Alibaba Cloud account.' : 'Use the APPID from your Tencent Cloud account. It also appears at the end of your bucket name.') +
+      ' Check where your account is registered and whether you can export the data. The bucket region alone cannot establish export compliance.',
+    bucket: 'Create a private bucket for files you sell. Choose a region offered in the connection form. ' +
+      (oss ? 'Include oss- once in the region name.' : 'Copy the full bucket name, including the hyphen and APPID.'),
+    upload: 'Upload your files to a folder in the bucket. Keep the folder name and region handy. If you change a file after approval, save your selection and approve it again.',
+    ready: 'Create a separate sub-user. Enter the bucket and folder in the connection form and copy the read-only policy to ' +
+      (oss ? 'RAM' : 'CAM') + '. Create new keys for that user. If access is denied, check the policy and folder. If keys were revoked, replace them in Workspace.',
+  };
+}
+
 const guides = {
+  alibaba_oss: connectorGuide('alibaba_oss'),
+  tencent_cos: connectorGuide('tencent_cos'),
   aws: {
     name: 'AWS S3', console: 'https://console.aws.amazon.com/s3/',
     start: 'https://aws.amazon.com/',
@@ -66,9 +92,15 @@ export function StorageSetupGuide({ provider, canConnectAWS, onConnectAWS, onClo
         <pre className="mt-3 overflow-x-auto rounded-lg bg-gray-50 p-3 text-xs" aria-label="R2 browser download settings">{awsBrowserDownloads}</pre>
         <a href="https://developers.cloudflare.com/r2/buckets/cors/" target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm text-indigo-700 underline">Cloudflare instructions for browser access (new tab)</a>
       </details>}
+      {step === 3 && provider !== 'aws' && provider !== 'r2' && <div className="mt-4 space-y-3 text-sm text-gray-700">
+        <p>Buyers download directly over the public internet. Revoking access stops new download links.</p>
+        <p>Unlike Cloudflare R2’s $0 egress, your account pays for outbound data and requests. Check your account’s rates before you connect.</p>
+        <p>Add this CORS rule in your bucket settings. Keep the bucket private.</p>
+        <pre className="overflow-x-auto rounded-lg bg-gray-50 p-3 text-xs" aria-label={guide.name + ' browser download settings'}>{browserDownloads}</pre>
+      </div>}
       {step === 0 && <button type="button" onClick={() => setStep(3)} className="mt-3 text-sm font-medium text-indigo-700 underline">I already have storage and files</button>}
       {step < 3 && <div className="mt-4 flex flex-wrap gap-4">
-        <a href={step === 0 ? guide.start : guide.console} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-indigo-700 underline">Open {guide.name === 'AWS S3' ? 'AWS' : 'Cloudflare'} (new tab)</a>
+        <a href={step === 0 ? guide.start : guide.console} target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-indigo-700 underline">Open {provider === 'aws' ? 'AWS' : provider === 'r2' ? 'Cloudflare' : storageProfiles[provider].cloud} (new tab)</a>
         <a href={provider === 'r2' && step === 2 ? 'https://developers.cloudflare.com/r2/objects/upload-objects/' : provider === 'r2' && step === 1 ? 'https://developers.cloudflare.com/r2/buckets/create-buckets/' : guide.docs} target="_blank" rel="noopener noreferrer" className="text-sm text-indigo-700 underline">Provider’s step-by-step instructions (new tab)</a>
       </div>}
       {step === 3 && provider === 'aws' && <><button type="button" disabled={!canConnectAWS} onClick={onConnectAWS} className={`mt-4 ${button}`}>Continue to AWS connection</button>{!canConnectAWS && <p className="mt-2 text-sm text-gray-600">AWS setup is not enabled here yet. Your files remain in your AWS account. Manage your existing listings while setup is paused. <Link href="/dashboard/listings" className="underline">Manage listings</Link></p>}</>}

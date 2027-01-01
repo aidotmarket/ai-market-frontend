@@ -1,22 +1,25 @@
 'use client';
 
+import {connectorRegions, connectors, storageProfiles, type StorageConnector} from '@/lib/workspaceStorage';
 import Link from 'next/link';
 import { useRef, useState } from 'react';
 import { StorageSetupGuide, type StorageProvider } from './StorageSetupGuide';
 import type { SellerWorkspaceCapabilities } from '@/api/sellerWorkspace';
 import { isAWSConnectionAvailable, isR2ConnectionAvailable } from '@/api/sellerWorkspace';
 
-export function StorageProviders({ capabilities, busy, onConnectAWS, onConnectR2 }: {
+export function StorageProviders({ capabilities, busy, onConnectAWS, onConnectR2, onConnect }: {
   capabilities: SellerWorkspaceCapabilities | null;
   busy: string | null;
   onConnectAWS: () => void;
   onConnectR2?: () => void;
+  onConnect?: (provider: StorageConnector) => void;
 }) {
   const [guide, setGuide] = useState<StorageProvider | null>(null);
   const guideButtons = useRef<Partial<Record<StorageProvider, HTMLButtonElement | null>>>({});
   const awsAvailable = capabilities !== null && isAWSConnectionAvailable(capabilities);
   const r2Available = capabilities !== null && isR2ConnectionAvailable(capabilities);
 
+  const available = connectors.filter(provider => connectorRegions(capabilities, provider).length);
   return (
     <section aria-labelledby="storage-providers-title">
       <h2 id="storage-providers-title" className="text-xl font-semibold text-gray-900">Connect your storage</h2>
@@ -51,8 +54,20 @@ export function StorageProviders({ capabilities, busy, onConnectAWS, onConnectR2
           {!r2Available && <Link href="/dashboard/listings" className="min-h-11 underline">Manage your listings</Link>}
           <button ref={(node) => { guideButtons.current.r2 = node; }} type="button" onClick={() => setGuide('r2')} aria-expanded={guide === 'r2'} className="mt-3 self-start text-sm font-medium text-indigo-700 underline">Help me set up Cloudflare storage</button>
         </article>
+        {available.map(provider => <article key={provider} className="flex flex-col rounded-xl border border-gray-200 bg-white p-6">
+          <h3 className="text-lg font-semibold text-gray-900">{storageProfiles[provider].name}</h3>
+          <p className="mt-4 flex-1 text-sm leading-6 text-gray-600">Use read-only keys for a private, dedicated bucket. Your account pays for requests and outbound data.</p>
+          <button type="button" disabled={busy !== null || !onConnect} onClick={() => onConnect?.(provider)}
+            className="mt-5 self-start rounded-lg bg-indigo-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+            Add {storageProfiles[provider].name} connection
+          </button>
+          <button ref={node => { guideButtons.current[provider] = node; }} type="button" onClick={() => setGuide(provider)}
+            aria-expanded={guide === provider} className="mt-3 self-start text-sm font-medium text-indigo-700 underline">
+            Help me set up {storageProfiles[provider].name}
+          </button>
+        </article>)}
       </div>
-      {guide && <StorageSetupGuide key={guide} provider={guide} canConnectAWS={awsAvailable && busy === null} onConnectAWS={onConnectAWS} onClose={() => { setGuide(null); guideButtons.current[guide]?.focus(); }} />}
+      {guide && (guide === 'aws' || guide === 'r2' || available.includes(guide)) && <StorageSetupGuide key={guide} provider={guide} canConnectAWS={awsAvailable && busy === null} onConnectAWS={onConnectAWS} onClose={() => { setGuide(null); guideButtons.current[guide]?.focus(); }} />}
     </section>
   );
 }

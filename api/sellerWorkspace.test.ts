@@ -6,12 +6,14 @@ import { useAuthStore } from '@/store/auth';
 const client = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
+  put: vi.fn(),
 }));
 
 vi.mock('./client', () => ({ api: client }));
 
 import {
   SellerWorkspaceApiError,
+  saveConnector,
   createIdempotencyKey,
   createSellerWorkspaceConnection,
   disconnectSellerWorkspaceConnection,
@@ -227,4 +229,25 @@ it('keeps network errors safe with no HTTP status or backend detail',async()=>{
  await expect(rejection).rejects.toBeInstanceOf(SellerWorkspaceApiError);
  await expect(rejection).rejects.toMatchObject({code:'unknown',status:undefined,detail:undefined,message:'unknown'});
  await expect(rejection).rejects.not.toThrow('private provider text');
+});
+
+it.each([
+  {provider:'alibaba_oss',access_key_id:'Private01',access_key_secret:'Private02',bucket:'sales',region:'oss-us-east-1'},
+  {provider:'tencent_cos',secret_id:'Private01',secret_key:'Private02',bucket:'sales-0012',region:'ap-singapore'},
+] as const)('binds $provider writes and discards unsafe errors', async fields => {
+  const input={...fields, account_id:'0012',scope:'prefix',prefix:'sales',expected_version:0,
+    dedicated_bucket_readonly:true,bandwidth_cost_acknowledged:true,disclosure_version:'v1'} as const;
+  const options={headers:{'Idempotency-Key':'sw.create.1'}};
+  client.post.mockResolvedValue({data:{connection:{id:'id'},replayed:false}});
+  await saveConnector(input,'sw.create.1');
+  expect(client.post).toHaveBeenCalledWith('/seller-workspace/connections/'+fields.provider,input,options);
+  client.put.mockRejectedValue(responseError(403,'Complete 2FA setup before connecting cloud storage'));
+  const rotation={...input,expected_version:1};
+  await expect(saveConnector(rotation,'sw.create.1','id')).rejects.toMatchObject({code:'two_factor_required'});
+  expect(client.put).toHaveBeenCalledWith('/seller-workspace/connections/id/'+fields.provider+'-credentials',rotation,options);
+  client.put.mockRejectedValue(responseError(422,'Private02'));
+  const error = await saveConnector(rotation,'sw.create.1','id').catch(reason => reason);
+  expect(error.code).toBe('verification_failed');
+  expect(error.detail).toBeUndefined();
+  expect(JSON.stringify(error)).not.toContain('Private');
 });

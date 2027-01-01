@@ -2,6 +2,7 @@ import axios from 'axios';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
+import {connectorRegions, connectors, type StorageConnector, type costConsent} from '@/lib/workspaceStorage';
 import { api } from './client';
 import type { ListingAuthorityReferences } from './listingAuthority';
 
@@ -17,6 +18,7 @@ export interface CapabilityStage {
 }
 
 export interface ProviderCapabilities {
+  regions?: string[];
   connect: CapabilityStage;
   profile: CapabilityStage;
   discovery?: CapabilityStage | null;
@@ -44,6 +46,8 @@ export interface SellerWorkspaceCapabilities {
   providers: {
     aws: ProviderCapabilities;
     r2: ProviderCapabilities;
+    alibaba_oss?: ProviderCapabilities;
+    tencent_cos?: ProviderCapabilities;
   };
 }
 
@@ -64,7 +68,7 @@ export type RotationSubstate =
 
 export interface SellerWorkspaceConnection extends ListingAuthorityReferences {
   id: string;
-  provider: 'aws' | 'r2';
+  provider: 'aws' | 'r2' | StorageConnector;
   status: ConnectionStatus;
   rotation_substate: RotationSubstate;
   version: number;
@@ -221,7 +225,10 @@ export function isR2ConnectionAvailable(capabilities: SellerWorkspaceCapabilitie
 
 export function isStorageDiscoveryAvailable(capabilities: SellerWorkspaceCapabilities): boolean {
   const discovery=capabilities?.providers?.r2?.discovery;
-  return isAWSDiscoveryAvailable(capabilities) || (isR2ConnectionAvailable(capabilities)
+  return connectors.some(provider => {
+    const stage = capabilities?.providers?.[provider]?.discovery;
+    return connectorRegions(capabilities, provider).length > 0 && stage?.enabled === true && stage.status === 'available';
+  }) || isAWSDiscoveryAvailable(capabilities) || (isR2ConnectionAvailable(capabilities)
     && discovery?.enabled === true && discovery.status === 'available');
 }
 
@@ -230,11 +237,31 @@ export interface R2ConnectionInput extends ConnectionScopeInput {
   access_key_id:string; secret_access_key:string; dedicated_bucket_readonly:true; expected_version:number;
 }
 
+export type ConnectorInput = ConnectionScopeInput & typeof costConsent & {
+  account_id: string; region: string; bucket: string; prefix: string; scope: ConnectionScope;
+  expected_version: number; dedicated_bucket_readonly: true;
+} & ({provider: 'alibaba_oss'; access_key_id: string; access_key_secret: string}
+  | {provider: 'tencent_cos'; secret_id: string; secret_key: string});
+
 export function saveR2Connection(input:R2ConnectionInput,idempotencyKey:string,connectionId?:string):Promise<ConnectionMutationResponse> {
+  return saveKeyConnection('r2', input, idempotencyKey, connectionId);
+}
+
+export async function saveConnector(input: ConnectorInput, idempotencyKey: string, connectionId?: string) {
+  try {
+    return await saveKeyConnection(input.provider, input, idempotencyKey, connectionId);
+  } catch (error) {
+    // Never propagate the request, response body or transport error from a credential write.
+    throw new SellerWorkspaceApiError(error instanceof SellerWorkspaceApiError ? error.code : 'unknown');
+  }
+}
+
+function saveKeyConnection(provider: 'r2' | StorageConnector, input: R2ConnectionInput | ConnectorInput,
+  idempotencyKey: string, connectionId?: string): Promise<ConnectionMutationResponse> {
   const options={headers:mutationHeaders(idempotencyKey)};
   return safely(connectionId
-    ? api.put(`${BASE_PATH}/connections/${encodeURIComponent(connectionId)}/r2-credentials`,input,options)
-    : api.post(`${BASE_PATH}/connections/r2`,input,options));
+    ? api.put(`${BASE_PATH}/connections/${encodeURIComponent(connectionId)}/${provider}-credentials`,input,options)
+    : api.post(`${BASE_PATH}/connections/${provider}`,input,options));
 }
 
 export function getSellerWorkspaceCapabilities(): Promise<SellerWorkspaceCapabilities> {

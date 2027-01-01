@@ -4,6 +4,8 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {publicListingPriceCopy} from '@/lib/public-listing-price';
 import SellerPublication from './SellerPublication';
 import SellerApproval from './SellerApproval';
+import * as storageTerms from '@/lib/workspaceStorage';
+import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
 import type {ApprovalReceipt, ListingReview} from '@/api/sellerListingReview';
 import {nativeClient} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
@@ -522,4 +524,47 @@ it.each([
   expect(api.publishListing).toHaveBeenCalledExactlyOnceWith(successor, expect.any(String), expect.any(AbortSignal), undefined);
   expect(onPublished).not.toHaveBeenCalled();
   expect(screen.queryByText(/published and available/)).toBeNull();
+});
+
+it('requires fresh publication consent for the exact provider, folder and connection version', async () => {
+  const storage = {id:'storage', provider:'alibaba_oss', bucket:'sales', prefix:'reports', version:1} as const;
+  const panel = (connection: Partial<SellerWorkspaceConnection>) =>
+    <SellerPublication approval={approval} active rendered connection={connection as SellerWorkspaceConnection}/>;
+  const view = render(panel(storage));
+  const publish = await screen.findByRole('button',{name:'Publish this listing'}) as HTMLButtonElement;
+  const checkbox = () => screen.getByRole('checkbox',{name:'I confirm ownership and accept these charges to my cloud account.'}) as HTMLInputElement;
+  expect(checkbox().checked).toBe(false);
+  expect(publish.disabled).toBe(true);
+  expect(screen.getByText('You confirm that you own this bucket and your account pays Alibaba Cloud directly for public outbound data transfer (egress) and requests, including GET and HEAD. Buyer downloads use your bandwidth. AI Market takes no margin on these charges.')).toBeTruthy();
+  expect(screen.getByText('Cloud validation is a future feature. Validation reads may incur additional charges. The terms will be shown before you enable it.')).toBeTruthy();
+  for (const change of [{prefix:'weekly'},{version:2},{provider:'tencent_cos'}] as const) {
+    fireEvent.click(checkbox());
+    expect(publish.disabled).toBe(false);
+    view.rerender(panel({...storage,...change}));
+    expect(checkbox().checked).toBe(false);
+    expect(publish.disabled).toBe(true);
+  }
+  expect(screen.getByText(/account pays Tencent Cloud/)).toBeTruthy();
+  fireEvent.click(checkbox());
+  const version = vi.spyOn<{disclosureVersion:string},'disclosureVersion'>(storageTerms,'disclosureVersion','get').mockReturnValue('v2');
+  view.rerender(panel({...storage,provider:'tencent_cos'}));
+  expect(checkbox().checked).toBe(false);
+  expect(publish.disabled).toBe(true);
+  version.mockRestore();
+  view.rerender(panel({...storage,provider:'tencent_cos'}));
+  api.publishListing.mockResolvedValue(publication);
+  fireEvent.click(checkbox());
+  fireEvent.click(publish);
+  await screen.findByText(/published and available/);
+  expect(api.publishListing).toHaveBeenCalledExactlyOnceWith(approval,expect.any(String),expect.any(AbortSignal),undefined,
+    {bandwidth_cost_acknowledged:true,disclosure_version:'v1'});
+});
+
+it.each(['aws','r2'] as const)('leaves %s publication unchanged',async provider => {
+  api.publishListing.mockResolvedValue(publication);
+  render(<SellerPublication approval={approval} active rendered connection={{provider} as SellerWorkspaceConnection}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  await screen.findByText(/published and available/);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(api.publishListing).toHaveBeenCalledExactlyOnceWith(approval,expect.any(String),expect.any(AbortSignal),undefined);
 });

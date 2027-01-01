@@ -12,6 +12,8 @@ import {authSessionOwner, isAuthSessionOwner} from '@/lib/auth-session-owner';
 import {authSessionIdentity, useAuthStore} from '@/store/auth';
 import SellerPublications from '@/components/seller-workspace/SellerPublications';
 import ConnectionScopeChoice from '@/components/seller-workspace/ConnectionScopeChoice';
+import {connectorRegions, hasStorageConnectors, disclosureVersion, providerNames, type StorageConnector} from '@/lib/workspaceStorage';
+import ConnectorForm from '@/components/seller-workspace/ConnectorForm';
 import R2ConnectionForm from '@/components/seller-workspace/R2ConnectionForm';
 import { StorageProviders } from '@/components/seller-workspace/StorageProviders';
 import SellerListingEditor from '@/components/seller-workspace/SellerListingEditor';
@@ -241,16 +243,16 @@ export default function SellerWorkspacePage() {
     setCapabilities(current => current ? {...current, sample_amendments: null} : current);
     void refreshSampleCapabilities();
   };
-  const [r2Form, setR2Form] = useState<{ visit: number; connection: SellerWorkspaceConnection | null }>();
-  const r2Visit = useRef(0);
-  const setR2Target = (connection: SellerWorkspaceConnection | null | undefined) => {
+  const [keyForm, setKeyForm] = useState<{ visit: number; connection: SellerWorkspaceConnection | null; provider: StorageConnector | 'r2' }>();
+  const keyVisit = useRef(0);
+  const setKeyTarget = (connection: SellerWorkspaceConnection | null | undefined, provider: StorageConnector | 'r2' = 'r2') => {
     if (connection === undefined) {
-      setR2Form(undefined);
+      setKeyForm(undefined);
       return;
     }
-    const next = { visit: ++r2Visit.current, connection };
+    const next = { visit: ++keyVisit.current, connection, provider };
     // Re-clicking the active target preserves its draft and in-flight submission.
-    setR2Form(current => current && current.connection?.id === connection?.id ? current : next);
+    setKeyForm(current => current && current.provider === provider && current.connection?.id === connection?.id ? current : next);
   };
   const [connections, setConnections] = useState<SellerWorkspaceConnection[]>([]);
   const connectionRead = useRef(0);
@@ -266,8 +268,19 @@ export default function SellerWorkspacePage() {
     setConnections(listed);
     return listed;
   }, [sessionIdentity]);
+  const hasConnectors = hasStorageConnectors(capabilities);
+  const availableConnections = useMemo(() => connections.filter(item => item.provider === 'aws' || item.provider === 'r2' ||
+    connectorRegions(capabilities, item.provider).includes(item.region ?? '')), [capabilities, connections]);
+  const browsable = useMemo(() => availableConnections.filter(({provider}) => {
+    if (provider === 'aws' || provider === 'r2') return true;
+    const stage = capabilities?.providers[provider]?.discovery;
+    return stage?.enabled === true && stage.status === 'available';
+  }), [availableConnections, capabilities]);
+  const target = connections.find(connection => connection.id === keyForm?.connection?.id) ?? keyForm?.connection;
   const [previousExpanded, setPreviousExpanded] = useState(false);
+  // Owners can disconnect a saved connection even after its provider or region is withdrawn.
   const { current: currentConnections, previous: previousConnections, groups: previousGroups } = partitionConnections(connections);
+  const availableCurrent = currentConnections.filter(item => availableConnections.some(saved => saved.id === item.id));
   const [authorizationSession, setAuthorizationSession] =
     useState<AuthorizationSession | null>(null);
   const authorizationRef = useRef<AuthorizationSession | null>(null);
@@ -353,7 +366,7 @@ export default function SellerWorkspacePage() {
         const capabilities = await getSellerWorkspaceCapabilities();
         if (cancelled) return;
         setCapabilities(capabilities);
-        const canConnect = isAWSConnectionAvailable(capabilities) || isR2ConnectionAvailable(capabilities);
+        const canConnect = isAWSConnectionAvailable(capabilities) || isR2ConnectionAvailable(capabilities) || hasStorageConnectors(capabilities);
         const canSaveDraft = capabilities.master.enabled && capabilities.drafts?.enabled && capabilities.drafts.status === 'available';
         const canUseAllai = capabilities.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available';
         if (!canConnect && !canSaveDraft && !canUseAllai) {
@@ -455,6 +468,7 @@ export default function SellerWorkspacePage() {
   };
 
   const handleCreate = async () => {
+    if (keyForm && keyForm.provider !== 'r2') setKeyTarget(undefined);
     const pending = partitionConnections(connections).current.find(connection => connection.provider === 'aws' && connection.status === 'pending_authorization');
     if (pending) return handleOpenAuthorization(pending);
     const operation = 'create-connection';
@@ -619,7 +633,7 @@ export default function SellerWorkspacePage() {
       setDisconnectConfirmation(null);
       // A successful disconnect is terminal even if its response retains a stale status.
       updateConnection({ ...result.connection, status: 'revoked', revoked_at: result.connection.revoked_at ?? new Date().toISOString() });
-      setR2Target(undefined);
+      setKeyTarget(undefined);
     } catch (error) {
       if (!closeForCapabilityError(error)) setActionError(safeActionMessage(error));
     } finally {
@@ -637,7 +651,7 @@ export default function SellerWorkspacePage() {
   };
 
   const navigate = (nextView: WorkspaceView) => {
-    setR2Target(undefined);
+    setKeyTarget(undefined);
     clearSensitive();
     setActionError(null);
     setDisconnectConfirmation(null);
@@ -716,23 +730,39 @@ export default function SellerWorkspacePage() {
   const sampleAmendmentsAvailable = sampleFilesAvailable &&
     capabilities?.sample_amendments?.enabled === true && capabilities.sample_amendments.status === 'available';
   const showAmendment = workspaceReady && sampleAmendmentsAvailable && !!sampleDraftId;
+  const keyFormProps = keyForm && {
+    wholeBucketConfirmation: capabilities?.whole_bucket_confirmation,
+    connection: target,
+    onClose: () => setKeyForm(current => current?.visit === keyForm.visit ? undefined : current),
+    onSaved: (saved: SellerWorkspaceConnection) => {
+      // Reconcile successful saves even after navigation, without rolling back a newer result.
+      setConnections(current => {
+        const existing = current.find(item => item.id === saved.id);
+        if (existing && existing.version > saved.version) return current;
+        return existing ? current.map(item => item.id === saved.id ? saved : item) : [...current, saved];
+      });
+      // Only the visit that submitted this save owns its dismissal.
+      setKeyForm(current => current?.visit === keyForm.visit ? undefined : current);
+    },
+  };
+  const regions = keyForm && keyForm.provider !== 'r2' ? connectorRegions(capabilities, keyForm.provider) : [];
   const showSavedData = capabilities?.master.enabled && capabilities.sources?.enabled && capabilities.sources.status === 'available';
   const showSavedListing = capabilities?.master.enabled && capabilities.drafts?.enabled && capabilities.drafts.status === 'available';
 
   return (
     <div className="space-y-6">
     {showAmendment && sampleDraftId && <SampleAmendmentEditor key={`${sessionIdentity}:${sampleDraftId}`} draftId={sampleDraftId}
-      connections={connections} refreshConnections={refreshConnections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
+      connections={availableConnections} refreshConnections={refreshConnections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
     <div hidden={showAmendment} className="space-y-6">
     {workspaceFallback ?? (
     <SellerListingDraftProvider
       enabled={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'}
       sampleCapability={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'&&capabilities?.samples?.enabled===true&&capabilities.samples.status==='available'}>
     <VectoraizImport />
-    <GuidedListingFlow connections={currentConnections} capabilities={capabilities} view={view} navigate={navigate}>
+    <GuidedListingFlow connections={availableCurrent} capabilities={capabilities} view={view} navigate={navigate}>
     <div className="space-y-6">
-      <WorkspaceOverview connections={currentConnections} view={view} onViewChange={navigate} />
-      <WorkspacePanel active={view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={connections} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={connections} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
+      <WorkspaceOverview connections={availableCurrent} view={view} onViewChange={navigate} />
+      <WorkspacePanel active={view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={browsable} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={browsable} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
       <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
       <WorkspacePanel active={view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
@@ -753,23 +783,13 @@ export default function SellerWorkspacePage() {
       <div className="space-y-6">
       {busyAction!==null&&<p role="status" className="text-sm text-gray-600">A storage connection action is in progress. Other connection actions will be available when it finishes.</p>}
 
-      <StorageProviders capabilities={capabilities} busy={busyAction} onConnectAWS={handleCreate} onConnectR2={() => {clearSensitive();setR2Target(partitionConnections(connections).current.find(connection => connection.provider === 'r2' && connection.status === 'pending_authorization') ?? null);}} />
-      {view === 'storage' && r2Form && <R2ConnectionForm
-        key={r2Form.visit}
-        wholeBucketConfirmation={capabilities?.whole_bucket_confirmation}
-        connection={connections.find(connection => connection.id === r2Form.connection?.id) ?? r2Form.connection}
-        onClose={() => setR2Form(current => current?.visit === r2Form.visit ? undefined : current)}
-        onSaved={saved => {
-          // Reconcile successful saves even after navigation, without rolling back a newer result.
-          setConnections(current => {
-            const existing = current.find(item => item.id === saved.id);
-            if (existing && existing.version > saved.version) return current;
-            return existing ? current.map(item => item.id === saved.id ? saved : item) : [...current, saved];
-          });
-          // Only the visit that submitted this save owns its dismissal.
-          setR2Form(current => current?.visit === r2Form.visit ? undefined : current);
-        }}
-      />}
+      <StorageProviders capabilities={capabilities} busy={busyAction}
+        onConnect={provider => {clearSensitive();setKeyTarget(null, provider);}} onConnectAWS={handleCreate} onConnectR2={() => {clearSensitive();setKeyTarget(partitionConnections(connections).current.find(connection => connection.provider === 'r2' && connection.status === 'pending_authorization') ?? null);}} />
+      {view === 'storage' && keyForm && keyFormProps && (keyForm.provider === 'r2'
+        ? <R2ConnectionForm key={keyForm.visit} {...keyFormProps}/>
+        : !showAmendment && regions.length > 0 && (!target || regions.includes(target.region ?? '')) && <ConnectorForm {...keyFormProps} provider={keyForm.provider} regions={regions}
+          key={JSON.stringify([sessionIdentity, keyForm.visit, target?.version, target?.scope, target?.prefix,
+            disclosureVersion, keyFormProps.wholeBucketConfirmation?.version])}/>)}
 
       {actionError && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
@@ -909,7 +929,7 @@ export default function SellerWorkspacePage() {
       {currentConnections.length === 0 ? (
         <div className="rounded-xl border border-gray-200 bg-white p-12 text-center shadow-sm">
           <h2 className="text-lg font-medium text-gray-900">No active storage connections</h2>
-          <p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-gray-500">Start with Add AWS connection. You will need access to your AWS account, the bucket containing your data, and the folder you want to connect.</p>
+          <p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-gray-500">{hasConnectors ? 'Add a connection to a bucket you own.' : 'Start with Add AWS connection. You will need access to your AWS account, the bucket containing your data, and the folder you want to connect.'}</p>
           <p className="mt-4 text-xs text-gray-500">Connecting storage does not publish your data.</p>
         </div>
       ) : (
@@ -919,7 +939,7 @@ export default function SellerWorkspacePage() {
             const terminal = ['expired', 'revoked', 'disabled'].includes(connection.status);
             const rotationPending = connection.rotation_substate === 'pending_verification';
             const awaitingSetup = connection.status === 'pending_authorization';
-            const providerLabel=connection.provider === 'r2' ? 'Cloudflare R2' : 'AWS S3';
+            const providerLabel=providerNames[connection.provider];
             return (
               <article key={connection.id} className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
                 <div className="flex flex-wrap items-start justify-between gap-4">
@@ -933,34 +953,34 @@ export default function SellerWorkspacePage() {
                     <p className="mt-1 break-all text-xs text-gray-500">{providerLabel} · {connectionScopeLabel(connection)}</p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {awaitingSetup && (
+                    {awaitingSetup && (connection.provider === 'aws' || connection.provider === 'r2') && (
                       <button
                         type="button"
-                        onClick={() => connection.provider === 'r2' ? setR2Target(connection) : handleOpenAuthorization(connection)}
+                        onClick={() => connection.provider === 'r2' ? setKeyTarget(connection) : handleOpenAuthorization(connection)}
                         disabled={busyAction !== null}
                         className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                       >
                         {busyAction === `authorization-${connection.id}` ? 'Opening...' : 'Open setup values'}
                       </button>
                     )}
-                    {connection.status === 'verified' && rotationPending && (
+                    {connection.status === 'verified' && rotationPending && (connection.provider === 'aws' || connection.provider === 'r2') && (
                       <button
                         type="button"
-                        onClick={() => connection.provider === 'r2' ? setR2Target(connection) : handleOpenAuthorization(connection)}
+                        onClick={() => connection.provider === 'r2' ? setKeyTarget(connection) : handleOpenAuthorization(connection)}
                         disabled={busyAction !== null}
                         className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                       >
                         Resume reconnect / rotation
                       </button>
                     )}
-                    {connection.status === 'verified' && !rotationPending && (
+                    {connection.status === 'verified' && !rotationPending && availableCurrent.includes(connection) && (
                       <button
                         type="button"
-                        onClick={() => connection.provider === 'r2' ? setR2Target(connection) : handleStartRotation(connection)}
+                        onClick={() => connection.provider === 'aws' ? handleStartRotation(connection) : setKeyTarget(connection, connection.provider)}
                         disabled={busyAction !== null}
                         className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                       >
-                        {connection.provider === 'r2' ? 'Replace access keys' : 'Start reconnect / rotation'}
+                        {connection.provider === 'aws' ? 'Start reconnect / rotation' : 'Replace access keys'}
                       </button>
                     )}
                     {!terminal && (
@@ -1046,7 +1066,7 @@ export default function SellerWorkspacePage() {
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <span className="break-all font-medium">{connectionName(newest)}</span>
                     {group.length > 1 && <span>x{group.length}</span>}
-                    <span>{newest.provider === 'aws' ? 'AWS S3' : 'Cloudflare R2'}{connectionScopeLabel(newest) ? ` · ${connectionScopeLabel(newest)}` : ''}</span>
+                    <span>{providerNames[newest.provider]}{connectionScopeLabel(newest) ? ` · ${connectionScopeLabel(newest)}` : ''}</span>
                     <span>{STATUS_PRESENTATION[newest.status].label}</span>
                   </div>
                   <details className="mt-2 text-xs">

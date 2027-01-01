@@ -1,4 +1,4 @@
-import type { WorkspaceDownload, WorkspaceFileGrant, WorkspaceFileEntry } from '@/api/sellerWorkspaceDownload';
+import {validateWorkspaceFileGrant, type WorkspaceDownload, type WorkspaceFileGrant, type WorkspaceFileEntry } from '@/api/sellerWorkspaceDownload';
 
 export interface DownloadWriter {
   write(data: Uint8Array): Promise<void>; close(): Promise<void>; abort(): Promise<void>;
@@ -13,14 +13,28 @@ export class WorkspaceDownloadError extends Error {
 export async function saveWorkspaceFile(entry: WorkspaceFileEntry, index: number, signal: AbortSignal,
   progress: (file: string, bytes: number, size: number, fileNumber: number) => void,
   loadGrant: (entry: WorkspaceFileEntry) => Promise<WorkspaceFileGrant>,
-  createWriter: (filename: string) => Promise<DownloadWriter>, fetchFile: typeof fetch = fetch): Promise<string> {
+  createWriter: (filename: string) => Promise<DownloadWriter>, fetchFile: typeof fetch = fetch, manifest?: WorkspaceDownload): Promise<string> {
   signal.throwIfAborted();
-  const file=await loadGrant(entry);
+  let file=await loadGrant(entry);
   signal.throwIfAborted();
   if (file.size!==entry.size || file.filename!==entry.filename) throw new WorkspaceDownloadError('size_changed');
-  if (Date.parse(file.expires_at) <= Date.now()) throw new WorkspaceDownloadError('unavailable');
-  const response = await fetchFile(file.url, {method:'GET',headers:{'If-Match':file.headers['If-Match']},
-    signal,mode:'cors',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store'});
+  const expires = () => Date.parse(file.expires_at) <= Date.now();
+  let response:Response;
+  for (let renewal=0;;renewal++) {
+    if (manifest?.provider || manifest?.allowed_grant_host) validateWorkspaceFileGrant(file, manifest, true);
+    if (!expires()) {
+      response = await fetchFile(file.url, {method:'GET',headers:{'If-Match':file.headers['If-Match']},
+        signal,mode:'cors',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store'});
+      if (!manifest?.provider || renewal>=2 || ![400,403].includes(response.status) || !expires()) break;
+      await response.body?.cancel().catch(() => undefined);
+    } else if (!manifest?.provider || renewal>=2) throw new WorkspaceDownloadError('unavailable');
+    signal.throwIfAborted();
+    const next = await loadGrant(entry);
+    signal.throwIfAborted();
+    if (next.size !== entry.size || next.filename !== entry.filename || next.headers['If-Match'] !== file.headers['If-Match'])
+      throw new WorkspaceDownloadError('file_changed');
+    file = next;
+  }
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel().catch(() => undefined);
     throw new WorkspaceDownloadError(response.status === 412 ? 'file_changed' : 'unavailable');
@@ -61,7 +75,7 @@ export async function streamWorkspaceDownload(bundle: WorkspaceDownload, directo
     await saveWorkspaceFile(entry,index,signal,progress,loadGrant,async filename => {
       const handle = await folder.getFileHandle(filename, {create:true});
       return handle.createWritable();
-    },fetchFile);
+    },fetchFile,bundle);
   }
   return folderName;
 }

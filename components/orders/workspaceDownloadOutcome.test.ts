@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import type {WorkspaceOutcomeReport} from '@/api/sellerWorkspaceDownload';
+import {api} from '@/api/client';
+vi.mock('@/api/client',()=>({api:{post:vi.fn()}}));
 
 const KEY='aim.workspace-download.v1:';
 const failedBack:WorkspaceOutcomeReport={state:'recorded',result:{outcome:'failed',counted:false,slot_returned:true,downloads_remaining:3,code:null}};
@@ -28,6 +30,78 @@ beforeEach(async () => {vi.resetModules();localStorage.clear();outcome=await imp
 afterEach(() => {vi.useRealTimers();vi.unstubAllGlobals();vi.restoreAllMocks();Reflect.deleteProperty(navigator,'locks');localStorage.clear();});
 
 describe('trackWorkspaceDownload',() => {
+  it.each(['mid-transfer','failed report'])('recovers the counted ID after a tab closed with a %s',async phase=>{
+    const requestId=crypto.randomUUID();
+    const report=vi.fn(async ():Promise<WorkspaceOutcomeReport> => ({state:'dropped',downloads_remaining:null,unconfirmed:true}));
+    if (phase==='mid-transfer') {
+      await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+      expect(read('order-1','s-1')).toMatchObject({request_id:requestId,outcome:null});
+    } else {
+      stored('order-1','s-1',{request_id:requestId,outcome:'failed',file_index:0});
+    }
+    withLocks();
+    vi.resetModules();
+    outcome=await import('./workspaceDownloadOutcome');
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(read('order-1','s-1')).toMatchObject({request_id:requestId,outcome:null,unconfirmed:true});
+    vi.resetModules();
+    outcome=await import('./workspaceDownloadOutcome');
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).toHaveBeenCalledOnce();
+    const start=await outcome.claimWorkspaceStart('order-1');
+    expect(start.requestId).toBe(requestId);
+    expect(start.sessionId).toBe('s-1');
+    start.release();
+  });
+  it('keeps the original start when writing a connector session fails',async()=>{
+    const start=await outcome.claimWorkspaceStart('order-1');
+    const fail=vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw new Error('full');});
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',later,start.requestId);
+    expect(tracker.stored).toBe(false);
+    start.release();
+    fail.mockRestore();
+    vi.resetModules();
+    outcome=await import('./workspaceDownloadOutcome');
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(start.requestId);
+  });
+  it('keeps a connector session through busy reports and the legacy age limit',async()=>{
+    stored('order-1','s-1',{request_id:crypto.randomUUID(),started:Date.now()-31*86400000,outcome:'failed',tries:2});
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',async()=>({state:'later',busy:true}));
+    expect(read('order-1','s-1')).toMatchObject({tries:3,outcome:'failed'});
+    const report=vi.fn(async()=>failedBack);
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).not.toHaveBeenCalled();
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(read('order-1','s-1').request_id);
+  });
+  it('sends at most three automatic HTTP reports across visits and keeps the counted ID',async()=>{
+    const requestId=crypto.randomUUID();
+    stored('order-1','s-1',{request_id:requestId,outcome:'failed'});
+    const post=vi.mocked(api.post).mockRejectedValue({isAxiosError:true,
+      config:{url:'/seller-workspace/orders/order-1/download/s-1/outcome'},response:{status:503}});
+    for (let visit=0;visit<5;visit++) {
+      await outcome.reportUnfinishedWorkspaceDownloads('order-1');
+      vi.resetModules();
+      outcome=await import('./workspaceDownloadOutcome');
+    }
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(read('order-1','s-1')).toMatchObject({request_id:requestId,tries:3});
+    expect((await outcome.claimWorkspaceStart('order-1',false,'s-1')).requestId).toBe(requestId);
+  });
+  it('shares the three automatic reports across continuations of a session and still accepts an explicit answer',async()=>{
+    const requestId=crypto.randomUUID();
+    const report=vi.fn(later);
+    for (let attempt=0;attempt<4;attempt++) {
+      const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+      await tracker.finish('failed');
+    }
+    expect(report).toHaveBeenCalledTimes(3);
+    expect(read('order-1','s-1')).toMatchObject({request_id:requestId,tries:3,outcome:'failed'});
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+    tracker.ask(1);
+    await outcome.answerWorkspaceDownload('order-1','s-1','completed',report);
+    expect(report).toHaveBeenCalledTimes(4);
+    expect(report).toHaveBeenLastCalledWith('order-1','s-1','completed');
+  });
   it('with Web Locks, remembers the session from the grant and holds its lock until the server has the outcome',async () => {
     const locks=withLocks();
     const report=vi.fn(async () => completed);
@@ -362,6 +436,102 @@ describe('every storage call of an asked download failing once',() => {
 
 describe('claimWorkspaceStart',() => {
   const START='aim.workspace-download-start.v1:';
+  it('skips pending reads without a connector and preserves an unreadable replacement during refresh',async()=>{
+    const key=`${START}order-1:replacement`;
+    localStorage.setItem(key,JSON.stringify({order_id:'order-1',request_id:'replacement',replaces:'s-1',started:Date.now(),tries:0}));
+    const real=Storage.prototype.getItem;
+    const get=vi.spyOn(Storage.prototype,'getItem').mockImplementation(function(this:Storage,name){
+      if (name===key) throw new Error('unavailable');
+      return real.call(this,name);
+    });
+    expect(outcome.continuation('order-1')).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+    stored('order-1','s-1',{request_id:'original',unconfirmed:true});
+    expect(outcome.continuation('order-1')).toBeNull();
+    expect(get).toHaveBeenCalledWith(key);
+    get.mockRestore();
+    expect(localStorage.getItem(key)).not.toBeNull();
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe('replacement');
+    retry.release();
+  });
+  it('stops under the order lock when a pending read fails, including on an explicit replacement',async()=>{
+    const locks=withLocks();
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.busy();first.busy();first.busy();first.release();
+    await vi.waitFor(()=>expect(locks.held.size).toBe(0));
+    const key=`${START}order-1:${first.requestId}`;
+    const before=localStorage.getItem(key);
+    for (const replace of [false,true]) {
+      vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+      await expect(outcome.claimWorkspaceStart('order-1',replace)).rejects.toThrow('Please try again');
+      expect(locks.held.size).toBe(0);
+      expect(Object.keys(localStorage)).toEqual([key]);
+      expect(localStorage.getItem(key)).toBe(before);
+    }
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe(first.requestId);
+    retry.release();
+  });
+  it('does not silently start a new download when a connector session cannot be read',async()=>{
+    stored('order-1','s-1',{request_id:'original'});
+    vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    await expect(outcome.claimWorkspaceStart('order-1')).rejects.toThrow('Please try again');
+    expect(Object.keys(localStorage)).toEqual([`${KEY}order-1:s-1`]);
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe('original');
+    retry.release();
+  });
+  it('does not discard a connector ID when reading the session for an answer fails',async()=>{
+    stored('order-1','s-1',{request_id:'original',asked:true});
+    const report=vi.fn(async ():Promise<WorkspaceOutcomeReport> => ({state:'dropped',downloads_remaining:null,unconfirmed:true}));
+    vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    expect(await outcome.answerWorkspaceDownload('order-1','s-1','failed',report)).toEqual({state:'later'});
+    expect(report).not.toHaveBeenCalled();
+    expect(read('order-1','s-1')).toMatchObject({request_id:'original',asked:true});
+  });
+  it('recovers the ID after a single failed initial write and a reload',async()=>{
+    vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.release();
+    vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe(first.requestId);
+    retry.release();
+  });
+  it('does not replace a different pending ID that appeared during the picker',async()=>{
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.busy();first.busy();first.busy();first.abandon();
+    const other=await outcome.claimWorkspaceStart('order-1');
+    other.release();
+    await expect(outcome.claimWorkspaceStart('order-1',true)).rejects.toBeInstanceOf(outcome.StaleWorkspaceSession);
+    expect(outcome.pendingWorkspaceStart('order-1')).toBe(other.requestId);
+  });
+  it.each(['throws','rejects','times out'])('starts without an order lock when the request %s',async failure=>{
+    vi.useFakeTimers();
+    let late!:()=>Promise<void>;
+    const request=(_name:string,_options:unknown,callback:(lock:unknown)=>Promise<void>)=>{
+      if (failure==='throws') throw new Error('blocked');
+      if (failure==='rejects') return Promise.reject(new Error('blocked'));
+      late=()=>callback({});
+      return new Promise<void>(()=>{});
+    };
+    Object.defineProperty(navigator,'locks',{value:{request},configurable:true});
+    const claim=outcome.claimWorkspaceStart('order-1');
+    await vi.advanceTimersByTimeAsync(2000);
+    const start=await claim;
+    expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).not.toBeNull();
+    if (failure==='times out') await late();
+    start.done();
+  });
+  it('rejects a pending retry when another ID has taken its place',async()=>{
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.abandon();
+    const next=await outcome.claimWorkspaceStart('order-1');
+    next.release();
+    await expect(outcome.claimWorkspaceStart('order-1',false,undefined,first.requestId)).rejects.toBeInstanceOf(outcome.StaleWorkspaceSession);
+    expect(outcome.pendingWorkspaceStart('order-1')).toBe(next.requestId);
+  });
   it('stores a new ID before it is used, and forgets it when done',async () => {
     const start=await outcome.claimWorkspaceStart('order-1');
     expect(JSON.parse(localStorage.getItem(`${START}order-1:${start.requestId}`)!)).toMatchObject({request_id:start.requestId,tries:0});
@@ -374,15 +544,16 @@ describe('claimWorkspaceStart',() => {
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(first.requestId);
     expect((await outcome.claimWorkspaceStart('order-2')).requestId).not.toBe(first.requestId);
   });
-  it('two tabs: an ID another tab is still sending is never sent here too',async () => {
+  it('holds the order lock until the start finishes or is released',async () => {
     const locks=withLocks();
     const tabA=await outcome.claimWorkspaceStart('order-1');
-    expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(true);
-    const tabB=await outcome.claimWorkspaceStart('order-1');
-    expect(tabB.requestId).not.toBe(tabA.requestId);
+    expect(locks.held.has('aim-workspace-download-start:order-1')).toBe(true);
+    await expect(outcome.claimWorkspaceStart('order-1')).rejects.toThrow('Download already in progress');
+    const other=await outcome.claimWorkspaceStart('order-2');
+    other.done();
     // Tab A reloads before its answer: its ID is free for the next press.
     tabA.release();
-    await vi.waitFor(() => expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(false));
+    await vi.waitFor(() => expect(locks.held.has('aim-workspace-download-start:order-1')).toBe(false));
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(tabA.requestId);
   });
   it('keeps an ID through any number of busy answers, says from the third that a new start may be offered, and forgets it only when abandoned',async () => {
