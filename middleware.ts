@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { listingLocales, requestPublicListing, requestedLocale } from './lib/public-listing-read';
+import { readProvenanceCard } from './lib/provenanceCard';
 import { detectAiBot } from './lib/aiBot';
 import { agentPagesEnabled, isAgentPage } from './lib/agent-pages';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
@@ -230,6 +231,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
             if (active != null && !(typeof active === 'string' && active === lang && listingLocales(payload).includes(active))) {
               return listingUnavailableResponse(503);
             }
+            if ('provenance_card' in payload && !readProvenanceCard(payload)) delete payload.provenance_card;
             listingData = encodeURIComponent(JSON.stringify(payload));
             listingId = 'id' in payload ? payload.id : undefined;
           }

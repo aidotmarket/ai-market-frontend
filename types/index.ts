@@ -433,6 +433,7 @@ export interface SourcePublisher {
 export type PublisherPublicInfo = LegacyPublisher | MarketplacePublisher | SourcePublisher;
 
 export interface ListingDetail extends GeneratedSampleFields {
+  provenance_card?: unknown;
   available_locales?: string[] | null;
   active_locale?: string | null;
   verification_scope?: string | null;
