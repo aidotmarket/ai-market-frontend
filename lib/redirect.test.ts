@@ -3,6 +3,16 @@ import { validateListingRedirect, validateRedirect } from './redirect';
 import { readRequestPrefillTarget, requestPrefillHref } from './request-prefill';
 
 describe('validateRedirect', () => {
+  it('allows only the static seller guide under /docs', () => {
+    const path = '/docs/seller-ai';
+    expect(validateRedirect(path)).toBe(path);
+    expect(validateRedirect(encodeURIComponent(path))).toBe(path);
+    for (const unsafe of ['/docs', '/docs/claude', path + '?profile=openai', path + '%3F', path + '#copy',
+      path + '/', path + '/other', path + '-other', path + '%0A', '/docs/Seller-ai']) {
+      expect(validateRedirect(unsafe, '')).toBe('');
+    }
+  });
+
   it('accepts only a booking UUID on the promotion return route', () => {
     const path = '/promote/7c1c23d9-d126-4a43-aef2-e4b7f582ee73';
     expect(validateRedirect(encodeURIComponent(path))).toBe(path);

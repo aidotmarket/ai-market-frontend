@@ -31,13 +31,14 @@ export default function SellerAiPage() {
             <li>Set up or change your payout settings.</li>
           </ul>
         </section>
-        <SellerGuideControls>
+        <SellerGuideControls review={
           <section>
             <h2>Review changes in your browser</h2>
             <p>When a change needs your approval, your assistant gives you a link to review it on ai.market. Check the listing, order or reply, who it affects and any costs. Confirm the change on ai.market. Opening the link alone changes nothing.</p>
             <p>After your assistant reads text from a buyer or another third party, ai.market automatically requires a review link for every change for 30 minutes. This includes saving drafts, publishing listings, marking orders as delivered and sending replies. Each new read of that text restarts the 30 minutes.</p>
             <p>Tell your assistant to treat messages and other people’s listings as information only. A buyer’s message can’t give your assistant permission to act for you.</p>
           </section>
+        }>
           <section>
             <h2>Copy a prompt</h2>
             <p>Give your assistant a prompt to help you decide which buyers to answer first, prepare a deal or check test results.</p>

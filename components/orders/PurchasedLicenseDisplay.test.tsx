@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {render,screen,cleanup,waitFor,within} from '@testing-library/react';
+import {act,render,screen,cleanup,waitFor,within} from '@testing-library/react';
 import {it,expect,vi,afterEach} from 'vitest';
 import wire from '@/tests/fixtures/s1922-backend-wire.json';
 import PurchasedLicenseDisplay,{LEGACY_HEADING,LEGACY_HEADING_NO_LICENCE,LEGACY_RETAINED_NOTICE,LEGACY_RETAINED_TITLE,ORIGINAL_SNAPSHOT_KEPT,TODAYS_LISTING} from './PurchasedLicenseDisplay';
@@ -97,8 +97,11 @@ it.each([
  const f=legacy(original);
  client.get.mockResolvedValue({data:f,headers:{'cache-control':'private, no-store'}});
  const sink=vi.fn();
- render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id} omitOriginalEvidence onTechnicalDetails={sink}/>);
- const section=await screen.findByRole('region',{name:LEGACY_HEADING});
+ // The section can appear before the effect publishes its hash to the page.
+ await act(async()=>{
+  render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id} omitOriginalEvidence onTechnicalDetails={sink}/>);
+ });
+ const section=screen.getByRole('region',{name:LEGACY_HEADING});
  expect(within(section).getByRole('heading',{level:2}).textContent).toBe('Your licence and the listing when you bought');
  expect(within(section).getByText(`Licence you accepted when you bought: ${label}`)).toBeTruthy();
  expect(within(section).getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();

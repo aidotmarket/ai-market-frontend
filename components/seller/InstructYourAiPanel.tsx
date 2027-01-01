@@ -12,24 +12,35 @@ export default function InstructYourAiPanel({ isOwner }: { isOwner: () => boolea
   return <PlaybookControls isOwner={isOwner} />;
 }
 
+type GuideContent = { review: ReactNode; children: ReactNode };
+
+function SignInNotice() {
+  return <p><Link href="/login?redirect=%2Fdocs%2Fseller-ai">Sign in as a seller</Link> to copy instructions for your account.</p>;
+}
+
 // The public guide can stay open across sign-in, sign-out and account changes.
-export function SellerGuideControls({ children }: { children: ReactNode }) {
+export function SellerGuideControls(guide: GuideContent) {
+  const sessionReady = useAuthStore(state => state.hydrated && !state.isLoading);
+  const isAuthenticated = useAuthStore(state => state.isAuthenticated);
   const identity = useAuthStore(authSessionIdentity);
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const isOwner = useCallback(
     () => owner === authSessionOwner() && identity === authSessionIdentity(useAuthStore.getState()),
     [identity, owner],
   );
+  if (!sessionReady) return null;
+  if (!isAuthenticated) return <>{guide.review}<SignInNotice /></>;
+
   return (
     <PlaybookControls
       key={JSON.stringify([identity, owner])}
       isOwner={isOwner}
-      guide={children}
+      guide={guide}
     />
   );
 }
 
-function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: ReactNode }) {
+function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: GuideContent }) {
   const [playbook, setPlaybook] = useState<SellerPlaybook | null>(null);
   const [feedback, setFeedback] = useState('');
   const [reloading, setReloading] = useState(false);
@@ -41,7 +52,7 @@ function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: 
     if (!isOwner()) return;
     const controller = new AbortController();
     request.current = controller;
-    getSellerPlaybook(undefined, controller.signal).then((result) => {
+    getSellerPlaybook(undefined, controller.signal, isOwner).then((result) => {
       if (controller.signal.aborted || !isOwner()) return;
       setPlaybook(result);
       setReloading(false);
@@ -70,6 +81,17 @@ function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: 
   );
 
   if (!playbook || playbook.status === 'not_offered') return null;
+  if (playbook.status === 'signed_out' || playbook.status === 'seller_only') {
+    if (!guide) return null;
+    return (
+      <>
+        {guide.review}
+        {playbook.status === 'signed_out' ? <SignInNotice /> : (
+          <p>These instructions are for active <Link href="/dashboard">seller accounts</Link>.</p>
+        )}
+      </>
+    );
+  }
 
   const controls = playbook.status === 'error' ? (
     <div className="space-y-4 text-sm text-gray-700">
@@ -82,7 +104,8 @@ function PlaybookControls({ isOwner, guide }: { isOwner: () => boolean; guide?: 
     </div>
   ) : (
     <>
-      {guide}
+      {guide?.review}
+      {guide?.children}
       <div className="min-w-0 space-y-4 text-sm text-gray-700">
         {!playbook.floorsAvailable && (
           <p>Minimum prices for new validation passes aren’t confirmed yet, so leave prices out of assistant drafts and check ai.market before quoting.</p>
