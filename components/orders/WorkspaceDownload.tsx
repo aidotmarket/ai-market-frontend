@@ -5,7 +5,7 @@ import axios from 'axios';
 import {deliveryNotice,deliveryPermitted} from '@/lib/order-purchase-evidence';
 import {requestWorkspaceDownload,requestWorkspaceFile,validateWorkspaceDownload, type WorkspaceDownload as DownloadBundle,type WorkspaceOutcomeReport} from '@/api/sellerWorkspaceDownload';
 import {saveWorkspaceFile,streamWorkspaceDownload,WorkspaceDownloadError,type DownloadDirectory} from './workspaceDownloadStream';
-import {answerWorkspaceDownload,askedWorkspaceDownloads,claimWorkspaceStart,connectorSession,continuation,pendingWorkspaceStart,StaleWorkspaceSession,takeEarlierDownloadNotice,trackWorkspaceDownload,type AskedDownload,type DownloadTracker,type WorkspaceStart} from './workspaceDownloadOutcome';
+import {answerWorkspaceDownload,askedWorkspaceDownloads,claimWorkspaceStart,connectorSession,continuation,pendingWorkspaceStart,StaleWorkspaceSession,WorkspaceStorageError,takeEarlierDownloadNotice,trackWorkspaceDownload,type AskedDownload,type DownloadTracker,type WorkspaceStart} from './workspaceDownloadOutcome';
 
 type PickerWindow = Window & {showDirectoryPicker?: (options:{mode:'readwrite'}) => Promise<DownloadDirectory>};
 const FALLBACK_MAX_BYTES=1_000_000_000;
@@ -189,8 +189,11 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       if (sessionId && (bundle.session_id!==sessionId || !bundle.provider)) throw new Error('Invalid download response');
       connector=!!bundle.provider;
       tracker=await trackWorkspaceDownload(orderId,bundle.session_id,undefined,connector ? requestId : undefined,operation.signal);
+      // Only the grant identifies the provider, and it may already have counted.
+      const missingId=connector && start.unstored && !tracker.stored;
       start.done(!connector || tracker.stored);
       start=undefined;
+      if (missingId) throw new WorkspaceStorageError('Your browser’s storage is full or blocked. The download stopped before any files were saved. It may have counted.');
       if (mounted.current) setSession(null);
       // The new download's count is the one shown; the support notice keeps its text.
       earlierNote=withoutCount(earlierNote);
@@ -282,6 +285,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       if (mounted.current) {
         setMessage('');
         if (failure instanceof StaleWorkspaceSession) setError(STALE_TEXT);
+        else if (failure instanceof WorkspaceStorageError) setError(failure.message);
         else if (failure instanceof Error && failure.message==='Download already in progress') setError(failure.message);
         else if (refusedReplacement) setError('A new download could not start. You can continue your previous download.');
         else if (operation.signal.aborted || (choosingFolder && failure instanceof DOMException && failure.name === 'AbortError')) setMessage(`Download cancelled. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}.`);

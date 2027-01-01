@@ -30,6 +30,45 @@ beforeEach(async () => {vi.resetModules();localStorage.clear();outcome=await imp
 afterEach(() => {vi.useRealTimers();vi.unstubAllGlobals();vi.restoreAllMocks();Reflect.deleteProperty(navigator,'locks');localStorage.clear();});
 
 describe('trackWorkspaceDownload',() => {
+  it('ends a completed record after three unanswered reports of its own across visits',async()=>{
+    const requestId=crypto.randomUUID();
+    stored('order-1','s-1',{request_id:requestId,outcome:'failed',tries:3});
+    const report=vi.fn(later);
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+    await tracker.finish('completed');
+    for (let visit=0;visit<3;visit++) {
+      vi.resetModules();
+      outcome=await import('./workspaceDownloadOutcome');
+      await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    }
+    expect(report.mock.calls).toEqual(Array(3).fill(['order-1','s-1','completed',undefined,undefined,1]));
+    expect(read('order-1','s-1')).toBeNull();
+  });
+  it('keeps completion when a later tracker tries to report failure',async()=>{
+    const requestId=crypto.randomUUID();
+    stored('order-1','s-1',{request_id:requestId,outcome:'completed',tries:1});
+    const report=vi.fn(later);
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+    await tracker.finish('failed');
+    expect(read('order-1','s-1')).toMatchObject({outcome:'completed'});
+    expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed',undefined,undefined,1);
+  });
+  it('ignores a stale missing-file answer after completion',async()=>{
+    stored('order-1','s-1',{request_id:'original',outcome:'completed',tries:1});
+    const report=vi.fn(async ():Promise<WorkspaceOutcomeReport> => ({state:'dropped',downloads_remaining:null,unconfirmed:true}));
+    await outcome.answerWorkspaceDownload('order-1','s-1','failed',report);
+    expect(report).not.toHaveBeenCalled();
+    expect(read('order-1','s-1')).toMatchObject({outcome:'completed'});
+  });
+  it('does not replace another tab’s completion with a late failure',async()=>{
+    const requestId=crypto.randomUUID();
+    const report=vi.fn(later);
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+    stored('order-1','s-1',{request_id:requestId,outcome:'completed',tries:1});
+    await tracker.finish('failed');
+    expect(report).not.toHaveBeenCalled();
+    expect(read('order-1','s-1')).toMatchObject({outcome:'completed',tries:1});
+  });
   it.each(['mid-transfer','failed report'])('recovers the counted ID after a tab closed with a %s',async phase=>{
     const requestId=crypto.randomUUID();
     const report=vi.fn(async ():Promise<WorkspaceOutcomeReport> => ({state:'dropped',downloads_remaining:null,unconfirmed:true}));
@@ -436,6 +475,18 @@ describe('every storage call of an asked download failing once',() => {
 
 describe('claimWorkspaceStart',() => {
   const START='aim.workspace-download-start.v1:';
+  it('keeps the previous durable session until the replacement is stored or ended',async()=>{
+    stored('order-1','s-1',{request_id:'original',outcome:'failed'});
+    const start=await outcome.claimWorkspaceStart('order-1',true);
+    const write=vi.spyOn(Storage.prototype,'setItem').mockImplementation(()=>{throw new Error('full');});
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-2',async()=>completed,start.requestId);
+    start.done(tracker.stored);
+    expect(read('order-1','s-1')).toMatchObject({request_id:'original'});
+    expect(localStorage.getItem(START+'order-1:'+start.requestId)).not.toBeNull();
+    write.mockRestore();
+    await tracker.finish('completed');
+    expect(localStorage.length).toBe(0);
+  });
   it('skips pending reads without a connector and preserves an unreadable replacement during refresh',async()=>{
     const key=`${START}order-1:replacement`;
     localStorage.setItem(key,JSON.stringify({order_id:'order-1',request_id:'replacement',replaces:'s-1',started:Date.now(),tries:0}));
