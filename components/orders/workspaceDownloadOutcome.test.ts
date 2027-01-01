@@ -44,6 +44,20 @@ describe('trackWorkspaceDownload',() => {
     expect(report.mock.calls).toEqual(Array(3).fill(['order-1','s-1','completed',undefined,undefined,1]));
     expect(read('order-1','s-1')).toBeNull();
   });
+  it.each(['ask','offerNewStart'])('preserves another tab’s completion before a stale %s without Web Locks',async action=>{
+    const requestId=crypto.randomUUID();
+    stored('order-1','s-1',{request_id:requestId});
+    const start=await outcome.claimWorkspaceStart('order-1');
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',later,requestId);
+    start.done();
+    stored('order-1','s-1',{request_id:requestId,outcome:'completed',tries:1});
+    const completedRecord=read('order-1','s-1');
+    if (action==='ask') tracker.ask(1);
+    else start.offerNewStart!();
+    expect(read('order-1','s-1')).toEqual(completedRecord);
+    expect(outcome.continuation('order-1')).toBeNull();
+    expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
+  });
   it('keeps completion when a later tracker tries to report failure',async()=>{
     const requestId=crypto.randomUUID();
     stored('order-1','s-1',{request_id:requestId,outcome:'completed',tries:1});
@@ -532,6 +546,11 @@ describe('claimWorkspaceStart',() => {
     const retry=await outcome.claimWorkspaceStart('order-1');
     expect(retry.requestId).toBe('original');
     retry.release();
+  });
+  it('uses the connector storage error when the session was already identified on this page',async()=>{
+    await outcome.trackWorkspaceDownload('order-1','s-1',later,'original');
+    vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    await expect(outcome.claimWorkspaceStart('order-1')).rejects.toBeInstanceOf(outcome.WorkspaceStorageError);
   });
   it('does not discard a connector ID when reading the session for an answer fails',async()=>{
     stored('order-1','s-1',{request_id:'original',asked:true});

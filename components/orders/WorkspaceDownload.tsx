@@ -53,6 +53,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
 }) {
   const [supported,setSupported]=useState<boolean|null>(null);
   const [busy,setBusy]=useState(false);
+  const [memoryOnly,setMemoryOnly]=useState(false);
   const [message,setMessage]=useState('');
   const [error,setError]=useState('');
   const [notes,setNotes]=useState<CountNote[]>([]);
@@ -189,12 +190,9 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       if (sessionId && (bundle.session_id!==sessionId || !bundle.provider)) throw new Error('Invalid download response');
       connector=!!bundle.provider;
       tracker=await trackWorkspaceDownload(orderId,bundle.session_id,undefined,connector ? requestId : undefined,operation.signal);
-      // Only the grant identifies the provider, and it may already have counted.
-      const missingId=connector && start.unstored && !tracker.stored;
-      start.done(!connector || tracker.stored);
+      const saved=start.done(!connector || tracker.stored);
       start=undefined;
-      if (missingId) throw new WorkspaceStorageError('Your browser’s storage is full or blocked. The download stopped before any files were saved. It may have counted.');
-      if (mounted.current) setSession(null);
+      if (mounted.current) { setMemoryOnly(!saved);setSession(null); }
       // The new download's count is the one shown; the support notice keeps its text.
       earlierNote=withoutCount(earlierNote);
       if (mounted.current) setNotes(earlierNote ? [earlierNote] : []);
@@ -305,7 +303,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
         else if (axios.isAxiosError(failure) && [403,404].includes(failure.response?.status ?? 0)) setError('This purchase does not currently include download access. Check your order details, or contact support for help.');
         else setError(`The download could not be completed. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}. Check your purchase before trying again.`);
       }
-    } finally { working.current=false;if (mounted.current) { setBusy(false);setSession(continuation(orderId));setAsked(waitingQuestion(orderId,handed.current)); } }
+    } finally { working.current=false;if (mounted.current) { setBusy(false);setMemoryOnly(false);setSession(continuation(orderId));setAsked(waitingQuestion(orderId,handed.current)); } }
   };
   const downloadLabel=busy ? 'Downloading…'
     : needsChoice ? 'Continue download'
@@ -337,6 +335,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
     <div className="flex gap-3"><button key={session?.session_id} type="button" onClick={() => void download()} disabled={busy || supported === null || Boolean(blocked)} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{downloadLabel}</button>
     {busy && <button type="button" onClick={() => controller.current?.abort()} className="rounded-lg border border-gray-300 px-4 py-2 text-sm">Cancel download</button>}</div>
     {blocked && !busy && <p data-download-blocked className="text-sm text-gray-700">{blocked}</p>}
+    {memoryOnly && <p role="status" className="text-sm text-gray-700">Keep this page open until the download finishes. Your browser could not save its progress.</p>}
     {message && <p role="status" className="break-all text-sm text-gray-700">{message}</p>}
     {error && <p role="alert" className="text-sm text-red-800">{error}</p>}
     {asked && !asked.earlier && !busy && <div role="group" aria-label="Did all files arrive?" className="space-y-2">

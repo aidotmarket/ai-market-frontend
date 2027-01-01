@@ -65,7 +65,14 @@ function keysOf(orderId:string,requireReadable=false):string[] {
   return [...keys];
 }
 function writeSession(value:StoredSession):boolean {
-  try { window.localStorage.setItem(keyFor(value.order_id,value.session_id),JSON.stringify(value));return true; } catch { return false; }
+  const key=keyFor(value.order_id,value.session_id);
+  // Without Web Locks another tab may have completed this session since we read it.
+  if (value.request_id && value.outcome!=='completed') {
+    const current=readSession(key);
+    if (current===undefined) return false;
+    if (current?.outcome==='completed') return true;
+  }
+  try { window.localStorage.setItem(key,JSON.stringify(value));return true; } catch { return false; }
 }
 // True only once the record is surely gone.
 function removeSession(key:string):boolean {
@@ -90,7 +97,10 @@ function endSession(key:string,session?:StoredSession):void {
   else known.set(key,null);
 }
 export class WorkspaceStorageError extends Error {}
-const retryError=() => new WorkspaceStorageError('This download could not be completed. Please try again.');
+const retryError=(connector=false) => {
+  const message='This download could not be completed. Please try again.';
+  return connector ? new WorkspaceStorageError(message) : new Error(message);
+};
 function storedKeys(prefix:string):string[]|undefined {
   const keys:string[]=[];
   try {
@@ -114,7 +124,7 @@ function sweep(orderId:string,requireReadable:boolean):string[] {
     const value=readSession(key);
     // Unreadable for now: leave it; what this page knows is added by keysOf.
     if (value===undefined) {
-      if (requireReadable && key.startsWith(`${PREFIX}${orderId}:`)) throw retryError();
+      if (requireReadable && key.startsWith(`${PREFIX}${orderId}:`)) throw retryError(!!known.get(key)?.value.request_id);
       return false;
     }
     if (!value || (!value.request_id && Date.now()-value.started>MAX_AGE_MS)) { removeSession(key);return false; }
@@ -125,7 +135,7 @@ function sweep(orderId:string,requireReadable:boolean):string[] {
 export function connectorSession(orderId:string,requireReadable=false) {
   for (const key of keysOf(orderId,requireReadable)) {
     const value=readCurrent(key);
-    if (value===undefined && requireReadable) throw retryError();
+    if (value===undefined && requireReadable) throw retryError(!!known.get(key)?.value.request_id);
     if (value?.request_id) return value;
   }
   return null;
@@ -181,6 +191,7 @@ async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeR
     value.outcome ??= 'failed';
     // Without Web Locks a second tab may have finished during this transfer.
     if (value.outcome==='failed' && readCurrent(key)?.outcome==='completed') return {state:'later'};
+    // Cleanup after three unanswered reports needs storage that accepts writes.
     if (value.tries>=MAX_TRIES) {
       if (value.outcome==='completed') endSession(key,value);
       else storeKnown(value);
@@ -393,7 +404,7 @@ function storedStarts(orderId:string):StoredStart[]|undefined {
 function startChoices(orderId:string,newStart=false) {
   const session=connectorSession(orderId,true);
   const pending=storedStarts(orderId);
-  if (!pending) throw retryError();
+  if (!pending) throw retryError(!!session);
   const replacement=session && pending.find(start=>start.replaces===session.session_id);
   const retry=replacement ?? (session || newStart ? undefined : pending[0]);
   return {session,pending,replacement,retry};
@@ -421,12 +432,11 @@ async function holdStart(orderId:string,signal?:AbortSignal):Promise<() => void>
 export class StaleWorkspaceSession extends Error {}
 export interface WorkspaceStart {
   requestId:string;
-  unstored?:boolean;
   sessionId?:string;
   replaces?:string;
   offerNewStart?():void;
-  // The grant arrived. Keep its ID for recovery if the session is only in memory.
-  done(stored?:boolean):void;
+  // Keep the start ID if the session is only in memory. Return false for a fresh ID with no durable copy.
+  done(stored?:boolean):boolean;
   // The start route answered 429 or 5xx: the ID stays. Returns true once it has
   // had three such answers, so the buyer may choose a new start.
   busy():boolean;
@@ -460,7 +470,7 @@ function selectStart(orderId:string,newStart:boolean,expectedSessionId:string|un
     const requestId=session.request_id;
     if (here.has(session.session_id)) throw new Error('Download already in progress');
     return {requestId,sessionId:session.session_id,release,
-      done:(stored=true) => {if (stored) endStart(startKey(orderId,requestId));release();},
+      done:(stored=true) => {if (stored) endStart(startKey(orderId,requestId));release();return true;},
       offerNewStart:() => {session.needsChoice=true;storeKnown(session);},
       abandon:release,
       busy:() => false};
@@ -487,13 +497,14 @@ function selectStart(orderId:string,newStart:boolean,expectedSessionId:string|un
     if (!saved) { startsHere.delete(key);throw retryError(); }
     endStart(startKey(orderId,previous.request_id));
   }
-  return {requestId:current.request_id,replaces:current.replaces,unstored:!saved && !retry,release,
+  return {requestId:current.request_id,replaces:current.replaces,release,
     done:(stored=true) => {
       if (stored) {
         if (current.replaces) endSession(keyFor(orderId,current.replaces),session ?? undefined);
         endStart(key);
       }
       release();
+      return stored || saved || !!retry;
     },
     abandon:() => { endStart(key);release(); },
     busy:() => {
