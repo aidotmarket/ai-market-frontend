@@ -11,7 +11,8 @@ it.each(['alibaba_oss', 'tencent_cos'] as const)('describes the English controls
   const {regions, cloud, account, keys} = storageProfiles[provider];
   render(<ConnectorForm provider={provider} regions={regions} onSaved={vi.fn()} onClose={vi.fn()}
     wholeBucketConfirmation={{version: 'v1', text: 'Confirm access'}}/>);
-  const bucket = provider === 'alibaba_oss' ? 'Bucket name' : 'Full bucket name including APPID (e.g. data-1234567890)';
+  const oss = provider === 'alibaba_oss';
+  const bucket = oss ? 'Bucket name' : 'Full bucket name including APPID (e.g. data-1234567890)';
   for (const label of [cloud + ' ' + account, 'Bucket region', bucket, 'Folder inside the bucket', ...keys,
     'These keys have read-only access to this dedicated bucket.']) {
     const field = screen.getByLabelText(label);
@@ -19,11 +20,22 @@ it.each(['alibaba_oss', 'tencent_cos'] as const)('describes the English controls
   }
   expect(screen.getByRole('button', {name: 'Verify and connect', description: '验证并连接'})).toBeTruthy();
   fireEvent.click(screen.getByRole('radio', {name: 'The whole bucket'}));
-  expect(screen.getByText(/请阅读上方说明/).lang).toBe('zh-Hans');
+  const name = oss ? '存储空间' : '存储桶';
+  expect(screen.getByText(new RegExp(`^请输入${account}和${name}名称。`)).lang).toBe('zh-Hans');
+  expect(screen.getByText(/请禁用或删除旧密钥。/).lang).toBe('zh-Hans');
+  if (oss) {
+    expect(screen.getByText(/单独创建一个 RAM 用户/).lang).toBe('zh-Hans');
+    expect(screen.getByText('输入该 RAM 用户的 AccessKey ID。').lang).toBe('zh-Hans');
+  }
+  expect(screen.getByText(`选择连接${name}内的一个文件夹或整个${name}。`).lang).toBe('zh-Hans');
+  expect(screen.getByText(`请阅读上方说明，确认允许访问整个${name}。`).lang).toBe('zh-Hans');
 });
 
 it.each(['alibaba_oss', 'tencent_cos'] as const)('keeps the binding English disclosure and v1 for %s', provider => {
-  const cloud = provider === 'alibaba_oss' ? 'Alibaba Cloud' : 'Tencent Cloud';
+  const oss = provider === 'alibaba_oss';
+  const bucket = oss ? '存储空间' : '存储桶';
+  const egress = oss ? '外网流出流量' : '外网下行流量';
+  const cloud = oss ? 'Alibaba Cloud' : 'Tencent Cloud';
   render(<StorageDisclosure provider={provider} checked={false} onChange={vi.fn()}/>);
   expect(screen.getByText('Use your own bucket with direct billing. Requester-pays and third-party billing are excluded. AI Market verifies read access only.')).toBeTruthy();
   expect(screen.getByText(`You confirm that you own this bucket and your account pays ${cloud} directly for public outbound data transfer (egress) and requests, including GET and HEAD. Buyer downloads use your bandwidth. AI Market takes no margin on these charges.`)).toBeTruthy();
@@ -31,5 +43,7 @@ it.each(['alibaba_oss', 'tencent_cos'] as const)('keeps the binding English disc
   expect(screen.getByLabelText('I confirm ownership and accept these charges to my cloud account.')).toBeTruthy();
   expect(screen.getByText('Disclosure version v1')).toBeTruthy();
   expect(screen.getByText(/以英文为准/).lang).toBe('zh-Hans');
-  expect(screen.getByText(/外网下行流量/).lang).toBe('zh-Hans');
+  expect(screen.getByText(`请使用您自己的${bucket}，由您的账号直接付费。不支持请求者付费和第三方付费。AI Market 仅验证读取权限。`).lang).toBe('zh-Hans');
+  expect(screen.getByText(`您确认：您拥有此${bucket}，并由您的账号直接向${oss ? '阿里云' : '腾讯云'}支付${egress}和请求（包括 GET 和 HEAD 请求）产生的费用。买家下载会占用您的带宽。AI Market 不从这些费用中赚取差价。`).lang).toBe('zh-Hans');
+  expect(screen.getByText(`我确认拥有此${bucket}，并同意由我的云账号承担这些费用。`).lang).toBe('zh-Hans');
 });

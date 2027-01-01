@@ -92,7 +92,7 @@ it('offers email sign-in/sign-up without promising delivery on a generic 200', a
   fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
   await waitFor(() => expect(requestMagicLink).toHaveBeenCalledExactlyOnceWith('new-customer@example.test', 'register'));
   expect(await screen.findByText(/Email link requested for new-customer@example.test/)).toBeTruthy();
-  expect(screen.getByText(/If it does not arrive, try again or sign in with your password\. If you don’t have a password, you can request a reset link\./)).toBeTruthy();
+  expect(screen.getByText('Email link requested for new-customer@example.test. Check your inbox and spam folder. If it does not arrive, try again or sign in with your password. If your account has no password yet, use “Forgot your password?” to set one. New to ai.market? Sign up with a password instead.')).toBeTruthy();
   expect(screen.queryByText(/we sent/i)).toBeNull();
   expect(consumeRequestAuthReturn('email', '/listings')).toBe(request);
   fireEvent.click(screen.getByRole('button', { name: 'Use password instead' }));

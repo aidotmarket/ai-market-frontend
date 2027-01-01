@@ -127,7 +127,8 @@ export default function ConnectorForm({provider, regions, connection, wholeBucke
         {wholeBucketConfirmation && (!connection || whole) && <div>
           <ConnectionScopeChoice value={scope} confirmation={wholeBucketConfirmation} confirmed={wholeConfirmed}
             onChange={connection ? undefined : value => { reset(); setScope(value); }} onConfirm={checked => { reset(); setWholeConfirmed(checked); }}/>
-          <p lang="zh-Hans" className="mt-1 text-sm">{whole ? zh.confirm : zh.scope}</p>
+          {!connection && <p lang="zh-Hans" className="mt-1 text-sm">{zh.scope}</p>}
+          {whole && <p lang="zh-Hans" className="mt-1 text-sm">{zh.confirm}</p>}
         </div>}
         {policy ? <details open>
           <summary className="cursor-pointer text-sm font-medium">{provider === 'alibaba_oss' ? 'RAM' : 'CAM'} read-only policy</summary>
