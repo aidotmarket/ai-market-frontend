@@ -5,6 +5,8 @@ export type SellerProfile = 'claude' | 'openai';
 
 export type SellerPlaybook =
   | { status: 'not_offered' }
+  | { status: 'signed_out' }
+  | { status: 'seller_only' }
   | { status: 'error' }
   | {
     status: 'ready';
@@ -66,7 +68,10 @@ export async function getSellerPlaybook(profile?: SellerProfile, signal?: AbortS
       pythonRecipe: data.polling_recipe ?? null,
     };
   } catch (error) {
-    if (isAxiosError(error) && error.response?.status === 404) return { status: 'not_offered' };
+    const status = isAxiosError(error) ? error.response?.status : undefined;
+    if (status === 401) return { status: 'signed_out' };
+    if (status === 403) return { status: 'seller_only' };
+    if (status === 404) return { status: 'not_offered' };
     return { status: 'error' };
   }
 }

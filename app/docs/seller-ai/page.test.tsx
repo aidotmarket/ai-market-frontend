@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '@/api/client';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { useAuthStore } from '@/store/auth';
 import SellerAiPage, { metadata } from './page';
 
 const playbook = {
@@ -18,8 +19,15 @@ const playbook = {
   polling_recipe: 'import time\n',
 };
 
+const session = { hydrated: true, isLoading: false, isAuthenticated: true, token: 'access-token' };
+
+beforeEach(() => {
+  useAuthStore.setState(session);
+});
+
 afterEach(() => {
   cleanup();
+  useAuthStore.setState(useAuthStore.getInitialState());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -41,6 +49,47 @@ it('explains account choice, automatic reviews and actions reserved for the sell
   expect(container.querySelector('script')).toBeNull();
   expect(container.textContent).toContain(playbook['SKILL.md']);
   expect(container.textContent).toContain(playbook.polling_recipe);
+});
+
+it('waits for session restoration, skips the request when signed out and loads prompts on sign-in', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({ data: playbook });
+  useAuthStore.setState({ hydrated: false, isAuthenticated: false, token: null });
+  const { container } = render(<SellerAiPage />);
+  expect(screen.queryByText(/Sign in as a seller/)).toBeNull();
+  act(() => useAuthStore.setState({ hydrated: true, isLoading: true }));
+  expect(screen.queryByText(/Sign in as a seller/)).toBeNull();
+  act(() => useAuthStore.setState({ isLoading: false }));
+  expect(get).not.toHaveBeenCalled();
+  expect(container.textContent).toContain('Sign in as a seller to copy instructions for your account.');
+  expect(screen.getByRole('link', { name: 'Sign in as a seller' }).getAttribute('href')).toBe('/login');
+  expect(screen.getByText('Review changes in your browser')).toBeTruthy();
+  expect(screen.queryByText(/Copy a prompt|couldn’t load|Try again/)).toBeNull();
+
+  act(() => useAuthStore.setState(session));
+  await screen.findByText('Read the next question');
+  expect(get).toHaveBeenCalledOnce();
+  expect(screen.getByText('Copy a prompt')).toBeTruthy();
+  expect(screen.queryByText(/Sign in as a seller/)).toBeNull();
+});
+
+it.each([
+  [401, 'Sign in as a seller to copy instructions for your account.', 'Sign in as a seller', '/login'],
+  [403, 'These instructions are for seller accounts.', 'seller accounts', '/dashboard'],
+] as const)('shows the account guidance and browser review section for %i', async (status, message, link, href) => {
+  vi.spyOn(api, 'get').mockRejectedValueOnce({ isAxiosError: true, response: { status } });
+  const { container } = render(<SellerAiPage />);
+  await screen.findByText('Review changes in your browser');
+  expect(container.textContent).toContain(message);
+  expect(screen.getByRole('link', { name: link }).getAttribute('href')).toBe(href);
+  expect(screen.queryByText(/Copy a prompt|couldn’t load/)).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('keeps the error and retry for a server failure', async () => {
+  vi.spyOn(api, 'get').mockRejectedValueOnce({ isAxiosError: true, response: { status: 500 } });
+  render(<SellerAiPage />);
+  await screen.findByText('We couldn’t load the seller assistant instructions right now.');
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
 });
 
 it('keeps only connection basics and Web-only actions when the endpoint returns 404', async () => {
