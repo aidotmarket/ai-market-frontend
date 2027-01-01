@@ -36,7 +36,10 @@ export default function SavedLicenseStep(){
   if(!store.available)return <p role="status">Saved drafts are unavailable in this Workspace, so your licence choice cannot be saved. Continue to Describe and price to prepare your listing, then return when saved drafts are available. <button onClick={()=>flow?.navigate('listing')}>Continue to Describe and price →</button></p>;
   if(!store.loaded)return <p role="status">{store.error?'Your saved draft could not be loaded. Retry before choosing a licence.':'Loading your saved licence choice…'} {store.error&&<button onClick={store.retry}>Retry</button>}</p>;
   return <section className="space-y-4" aria-label="Choose a licence"><h2 className="text-xl font-semibold">Choose a licence</h2>
-    <SellerLicenseSelection value={value} onChange={v=>{setEdited(v);setError('');}} disabled={busy} onIdentityStateChange={setIdentity} onLegalDirtyChange={setLegalDirty} evaluationOnlyEnabled={evaluationOnlyEnabled} legalIdentityEnabled />
+    <SellerLicenseSelection value={value} onChange={v=>{setEdited(v);setError('');}} disabled={busy} onIdentityStateChange={state=>{
+      setIdentity(state);
+      flowRef.current?.setLegalCountry?.(state.kind==='known' ? state.value.jurisdiction ?? undefined : undefined);
+    }} onLegalDirtyChange={setLegalDirty} evaluationOnlyEnabled={evaluationOnlyEnabled} legalIdentityEnabled />
     {!ready&&!licenceBlocked&&<p role="status" className="text-sm text-amber-900">{legalDirty?'Save your legal name and country first.':identity.kind!=='known'?'Confirm your legal name and country before saving the licence choice.':!stock.ready&&value.license_sha256?'Verify the licence documents before continuing.':'Add signer details and tick the confirmation box to continue.'}</p>}
     {!changed&&<p role="status">Licence choice saved to your account.</p>}
     {changed&&<button type="button" disabled={busy||!ready} onClick={()=>void save()} className="rounded-lg border px-4 py-2">{busy?'Saving licence choice…':'Save licence choice'}</button>}

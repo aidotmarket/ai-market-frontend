@@ -14,6 +14,9 @@ vi.mock('@/api/pending-actions', async (importOriginal) => ({ ...await importOri
 import PendingActionPage from './page';
 import type { PendingAction } from '@/api/pending-actions';
 import type { User } from '@/types';
+import { card, target } from '@/tests/sellerProvenanceFixture';
+import { copy } from '@/components/seller/provenance/copy';
+import { safetyKeys } from '@/api/sellerProvenance';
 // Produced by cea28992's build_review_summary and validated by its schema,
 // using its registered action copy and input models with synthetic locked facts.
 import backendSummaries from '@/tests/fixtures/pending-action-review-cea28992.json';
@@ -31,6 +34,88 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 const review = async () => { render(<PendingActionPage />); await screen.findByRole('button', { name: 'Confirm' }); };
 const noDecisions = () => { expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull(); expect(screen.queryByRole('button', { name: 'Decline' })).toBeNull(); };
+
+it('shows the entire provenance request and uses the existing pending action decision', async () => {
+  const summary = { ...action.summary, action: 'provenance.request_confirm', binding_terms: {
+    card, target_kind: target.kind, target_id: target.draft_id, completed_card_sha256: 'a'.repeat(64), originating_channel: 'connector',
+  } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  await review();
+  const details = screen.getByText(copy.exactTerms[0]).closest('details')!;
+  expect(details.open).toBe(false);
+  expect(details.textContent).toContain(target.draft_id);
+  const visible = within(screen.getByText(copy.publicView[0]).closest('section')!.parentElement!);
+  for (const key of safetyKeys) expect(visible.getByText(copy[key][0])).toBeTruthy();
+  expect(visible.getByText(copy.draftListing[0])).toBeTruthy();
+  expect(visible.queryByText(target.draft_id)).toBeNull();
+  expect(visible.getByText('Spain')).toBeTruthy();
+  expect(visible.getByText(copy.confirmed_export_lawful[0])).toBeTruthy();
+  expect(visible.getByText(card.rights_evidence_ref!)).toBeTruthy();
+  expect(visible.getByText(card.seller_notes!)).toBeTruthy();
+  expect(visible.getByText('gpt, claude, gemini, llama')).toBeTruthy();
+  expect(mocks.decide).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+  expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'confirm', action.summary_hash);
+});
+async function expectDeclineOnly(summary: Record<string, unknown>) {
+  mocks.get.mockResolvedValue({ ...action, summary });
+  render(<PendingActionPage />);
+  await screen.findByText(copy.pendingUnavailable[0]);
+  expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Decline' })); });
+  expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'decline', action.summary_hash);
+}
+
+it.each([undefined, '{', { ...card, seller_notes: 42 }])('allows only decline for unreadable provenance %o', async value => {
+  const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
+    card, provenance_card: card, binding_terms: { card: value, provenance_card: card } };
+  await expectDeclineOnly(summary);
+});
+
+const source = card.source_and_creation;
+it.each([
+  { card: { ...card, target: { ...target, listing_id: target.draft_id } } },
+  { card: { ...card, target: { kind: 'listing_version', listing_id: target.draft_id, listing_version_id: mocks.id } } },
+  { card: { ...card, target: { kind: 'legacy_listing', draft_id: target.draft_id } } },
+  { target_kind: 'legacy_listing' },
+  { target_id: mocks.id },
+  { completed_card_sha256: 'invalid' },
+  { card: { ...card, expected_card_sha256: 'b'.repeat(64) }, completed_card_sha256: 'a'.repeat(64) },
+  { card: { ...card, source_and_creation: { ...source, human_synthetic_split: 'human_only', frontier_model_mixing: 'none', frontier_model_families: [] } } },
+  { card: { ...card, source_and_creation: { ...source, synthetic_share_pct: null } } },
+  { card: { ...card, source_and_creation: { ...source, frontier_model_mixing: 'none' } } },
+  { card: { ...card, source_and_creation: { ...source, frontier_model_families: [] } } },
+  { card: { ...card, source_and_creation: { ...source, human_synthetic_split: 'human_only', synthetic_share_pct: null } } },
+  { card: { ...card, rights_attestation_status: 'self_attested' } },
+  { card: { ...card, rights_evidence_ref: null } },
+])('allows only decline for inconsistent provenance terms %o', async invalid => {
+  const summary = { ...action.summary, action: 'provenance.request_confirm', binding_terms: { card, ...invalid } };
+  await expectDeclineOnly(summary);
+});
+
+it.each([
+  { kind: 'listing_version', listing_version_id: mocks.id },
+  { kind: 'legacy_listing', listing_id: mocks.id },
+  { kind: 'direct_staged', listing_id: mocks.id },
+  { kind: 'connector_preparation', preparation_id: mocks.id },
+])('uses a listing fallback for $kind', async target => {
+  const summary = { ...action.summary, action: 'provenance.request_confirm',
+    binding_terms: { card: { ...card, target }, target_kind: target.kind, target_id: mocks.id } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  await review();
+  expect(screen.getByText('This listing')).toBeTruthy();
+});
+
+it('uses the listing title in a provenance action without displaying version or listing IDs', async () => {
+  const version = { kind: 'listing_version', listing_version_id: '720f9390-4b54-4b0e-bb46-c60146b87c8c' };
+  const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
+    binding_terms: { card: JSON.stringify({ ...card, target: version }), listing_title: 'Road traffic' } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  await review();
+  expect(screen.getByText('Road traffic', { selector: 'dd[dir=auto]' })).toBeTruthy();
+  expect(screen.queryByText(target.draft_id)).toBeNull();
+  expect(screen.queryByText(version.listing_version_id)).toBeNull();
+});
 
 it('loads without decision controls or automatic writes', () => {
   mocks.get.mockReturnValue(new Promise(() => {})); render(<PendingActionPage />);

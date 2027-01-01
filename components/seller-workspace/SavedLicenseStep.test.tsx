@@ -6,9 +6,9 @@ import SavedLicenseStep from './SavedLicenseStep';
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests} from './SellerListingDraftStore';
 import {AI_USE_MODE_EVALUATION_ONLY,createStandardSelection,LICENSE_HASHES_1_0} from '@/api/listingLicenses';
 import {emptyGuidedDraft} from '@/tests/guidedListingFixture';
-const mocks=vi.hoisted(()=>({read:vi.fn(),save:vi.fn(),navigate:vi.fn(),dirty:vi.fn(),enabled:true}));
+const mocks=vi.hoisted(()=>({read:vi.fn(),save:vi.fn(),navigate:vi.fn(),dirty:vi.fn(),setLegalCountry:vi.fn(),enabled:true}));
 vi.mock('@/api/sellerListingDraft',()=>({readListingDraft:mocks.read,saveListingDraft:mocks.save}));
-vi.mock('./GuidedListingFlow',()=>({useListingFlow:()=>({licensesEnabled:mocks.enabled,navigate:mocks.navigate,setLicenceDirty:mocks.dirty})}));
+vi.mock('./GuidedListingFlow',()=>({useListingFlow:()=>({licensesEnabled:mocks.enabled,navigate:mocks.navigate,setLicenceDirty:mocks.dirty,setLegalCountry:mocks.setLegalCountry})}));
 vi.mock('@/api/sellerLegalIdentity',async original=>({...await original<typeof import('@/api/sellerLegalIdentity')>(),getSellerLegalIdentity:vi.fn().mockResolvedValue({status:'known',source:'stripe_connect',legal_name:'Synthetic Seller',jurisdiction:'ES',version:1}),refreshSellerLegalIdentity:vi.fn().mockResolvedValue({status:'known',source:'stripe_connect',legal_name:'Synthetic Seller',jurisdiction:'ES',version:1})}));
 const selected={...createStandardSelection(),identity_version:1,seller_acceptance:{signer_name:'Sam Seller',signer_title:'Owner',authority_confirmed:true}};
 const saved={version:2,updated_at:'2026-10-01T00:00:00Z',content:{...emptyGuidedDraft,license_selection:selected}};
@@ -17,6 +17,7 @@ afterEach(()=>{cleanup();vi.clearAllMocks();});beforeEach(()=>{resetSellerListin
 describe('separate saved licence task',()=>{
  it('treats a saved complete choice as confirmed and moves on without another save',async()=>{
   renderStep();await screen.findByText('Legal name on the licence: Synthetic Seller (ES)');expect(screen.queryByRole('button',{name:'Save licence choice'})).toBeNull();
+  expect(mocks.setLegalCountry).toHaveBeenCalledWith('ES');
   fireEvent.click(screen.getByRole('button',{name:'Next: Describe and price →'}));await waitFor(()=>expect(mocks.navigate).toHaveBeenCalledWith('listing'));expect(mocks.save).not.toHaveBeenCalled();
  });
  it('saves changed licence details with empty category before Next, showing the reason and staying on failure',async()=>{

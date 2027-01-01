@@ -61,6 +61,14 @@ async function renderEditor(){
  return editor;
 }
 
+it('uses the legacy listing for provenance when only an authority version exists', async () => {
+  wire.get.mockResolvedValueOnce({ data: { ...listing, status: 'published', authority_version_id: version } });
+  await renderEditor();
+  expect(wire.get).toHaveBeenCalledWith('/seller/provenance', {
+    params: { target_kind: 'legacy_listing', target_id: listing.id }, signal: expect.any(AbortSignal),
+  });
+});
+
 it('import → Continue editing → refresh without receipt → metadata change → reconfirm buyer names',async()=>{
  wire.consume.mockResolvedValueOnce({handoff:{version:1,pack_id:draftId,draft:{title:'Vector pack',description:'Useful vectors',brief:'',category:'Technology',tags:''},files:gatewayFiles.map(f=>({size:f.size_bytes,sha256:f.description.sha256}))},encoded:'compressed',expires:Date.now()+60000,account:'seller',route:'/dashboard/gateways',key:draftId});
  const importer=render(<VectoraizImport mode="gateway"/>);

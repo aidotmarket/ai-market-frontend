@@ -13,6 +13,8 @@ import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupPr
 import { useToast } from '@/components/Toast';
 import { belowListingStorageMinimum, belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
+import SellerProvenance, { publicationRefusal } from '@/components/seller/provenance/SellerProvenance';
+import { copy as provenanceCopy } from '@/components/seller/provenance/copy';
 import { formatListingActionError, listingTagValidationError } from '@/lib/listing-action-error';
 import { normalizeListingTags, TAG_LENGTH_HINT, tagSeparators, tagTooLong } from '@/lib/listing-tags';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
@@ -75,6 +77,9 @@ export default function EditListingPage() {
   const [priceError, setPriceError] = useState<string | null>(null);
 
   const account=useAuthStore(state=>state.user?.id);
+  const [legalIdentity, setLegalIdentity] = useState<{account: string | undefined; country: string}>();
+  const [provenanceDirty, setProvenanceDirty] = useState(false);
+  const [listingVersion, setListingVersion] = useState<string | null>(null);
   const [authorityReference,setAuthorityReference]=useState<{id:string;account:string|undefined;version:string|null}|null>(null);
   const authorityVersion=authorityReference?.id===id&&authorityReference.account===account?authorityReference.version:null;
   useEffect(()=>{
@@ -165,6 +170,7 @@ export default function EditListingPage() {
       const [res, capabilities] = await Promise.all([getListing(id), getSellerWorkspaceCapabilities().catch(() => null)]);
       if (!sameSession()) return;
       const l = res as any;
+      setListingVersion(typeof l.listing_version_id === 'string' ? l.listing_version_id : null);
       const licensesEnabled = capabilities?.listing_licenses === true;
       setListingLicensesEnabled(licensesEnabled);
       setEvaluationOnlyEnabled(evaluationOnlyLicenceEnabled(capabilities));
@@ -313,6 +319,7 @@ export default function EditListingPage() {
     try { await refreshSellerLegalIdentity(); } catch { /* a saved identity stays usable during a Stripe outage */ }
     try {
       const identity = await getSellerLegalIdentity();
+      setLegalIdentity(identity.status === 'known' ? { account, country: identity.jurisdiction } : undefined);
       if (identity.status === 'known') return { ...rest, identity_version: identity.version };
     } catch { /* the publish response reports any identity refusal */ }
     return rest;
@@ -350,7 +357,9 @@ export default function EditListingPage() {
       const code = gatewayErrorCode(err);
       const identityFailure = listingLicensesEnabled ? legalIdentityFailure(err) : 'other';
       const priceRefusal = publicPriceRefusal(err, priceCopy);
-      if (licenseSelectionInvalid(err)) setPublishError(LICENSE_SELECTION_INVALID);
+      const provenance = publicationRefusal(err, locale === 'zh-Hans');
+      if (provenance) setPublishError(provenance);
+      else if (licenseSelectionInvalid(err)) setPublishError(LICENSE_SELECTION_INVALID);
       else if (priceRefusal) setPublishError(priceRefusal);
       else if (identityFailure === 'required') setPublishError('Save your legal name and country before publishing a licensed listing. You can add them in the licence step of Seller Workspace.');
       else if (identityFailure === 'conflict') setPublishError(`Your legal details need a quick check by our support team before you can publish. Contact support: ${LEGAL_IDENTITY_SUPPORT_PATH}`);
@@ -389,7 +398,9 @@ export default function EditListingPage() {
           <p className="mt-1 text-sm text-gray-500">Update your listing details.</p>
         </div>
         <button
-          onClick={() => router.push('/dashboard/listings')}
+          onClick={() => {
+            if (!provenanceDirty || window.confirm(provenanceCopy.leave[locale === 'zh-Hans' ? 1 : 0])) router.push('/dashboard/listings');
+          }}
           className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
         >
           Back to Listings
@@ -635,6 +646,11 @@ export default function EditListingPage() {
       {data.status === 'draft' && <ListingGatewaySource listingId={id} onSourceDirty={onSourceDirty} onSourceSaved={onSourceSaved} />}
 
       <SellerAtAGlance listingId={id} slug={listingSlug} active={!saving} revision={summaryRevision} />
+      {account && (data.status === 'published' || data.status === 'unlisted') &&
+        <SellerProvenance onDirty={setProvenanceDirty} listingTitle={savedData?.title}
+          legalCountry={legalIdentity?.account === account ? legalIdentity?.country : undefined} target={listingVersion
+          ? { kind: 'listing_version', listing_version_id: listingVersion }
+          : { kind: 'legacy_listing', listing_id: id }} />}
 
       {/* Actions */}
       <PurchaserReview versionId={authorityVersion} />

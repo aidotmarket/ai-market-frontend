@@ -5,6 +5,7 @@ import type { SavedListingDraft } from '../api/sellerListingDraft';
 import type { ApprovalReceipt, ListingReview } from '../api/sellerListingReview';
 import type { PreparedListing } from '../api/sellerListingPreparation';
 import type { SellerLegalIdentity } from '../api/sellerLegalIdentity';
+import type { SellerState } from '../api/sellerProvenance';
 import type { User } from '../types';
 import { categoryRows, emptyGuidedDraft, guidedCapabilities, guidedConnection, guidedObjects } from './guidedListingFixture';
 
@@ -28,9 +29,13 @@ const licenseSelection = {
 };
 
 export const savedTitle = 'Synthetic weekly sales';
+export const emptyProvenance: SellerState = {
+  latest_ai_draft: null, latest_confirmed_card: null, review_status: 'none',
+  active_confirmed_card_id: null, seller_visible_reason_codes: [], pending_confirm_action_id: null,
+};
 // Fake in-memory session value returned by the mocked /auth/refresh; not a credential.
 export const mockSession = 'synthetic-workspace-session';
-const draft = {
+export const draft = {
   draft_id: id(3), version: 1, updated_at: savedAt,
   content: {
     ...emptyGuidedDraft, title: savedTitle, description: 'Synthetic weekly sales data.',

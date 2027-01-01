@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { savedTitle, mockSession, workspaceReads } from './workspaceRuntimeFixture';
+import { draft, emptyProvenance, savedTitle, mockSession, workspaceReads } from './workspaceRuntimeFixture';
 
 const legalRefreshPath = '/api/v1/seller-workspace/legal-identity/refresh';
 
@@ -32,6 +32,10 @@ test('a saved Seller Workspace draft renders across all sections on the producti
     }
     if (method === 'POST' && pathname === legalRefreshPath) {
       return route.fulfill({ headers, status: 403, json: { detail: 'Forbidden' } });
+    }
+    if (method === 'GET' && pathname === '/api/v1/seller/provenance' &&
+        search === `?target_kind=workspace_draft&target_id=${draft.draft_id}`) {
+      return route.fulfill({ headers, json: emptyProvenance });
     }
     if (method === 'GET' && workspaceReads.has(pathname)) {
       return route.fulfill({ headers, json: workspaceReads.get(pathname) });
@@ -71,7 +75,10 @@ test('a saved Seller Workspace draft renders across all sections on the producti
           await expect(main.getByRole('textbox', { name: 'Title', exact: true })).toHaveValue(savedTitle);
           await expect(main.getByRole('heading', { name: 'Documents', exact: true })).toBeVisible();
         }
-        if (button === 'Review') await expect(main.getByRole('heading', { name: savedTitle, exact: true })).toBeVisible();
+        if (button === 'Review') {
+          await expect(main.getByRole('heading', { name: savedTitle, exact: true })).toBeVisible();
+          await expect(main.getByRole('heading', { name: 'Provenance & Rights', exact: true })).toBeVisible();
+        }
         if (button === 'Publish') await expect(main.getByRole('button', { name: 'Publish this listing' })).toBeEnabled();
         if (button === 'Your listings') await expect(main.getByText(/No Workspace listings on this page/)).toBeVisible();
         await expect(crashText).toHaveCount(0);

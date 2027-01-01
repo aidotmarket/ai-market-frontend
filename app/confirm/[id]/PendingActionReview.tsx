@@ -12,6 +12,7 @@ import SellerBatchReview from '@/components/SellerBatchReview';
 import SellerOperationReceipt from '@/components/SellerOperationReceipt';
 import { isSellerBatchSummary, isSellerSingleSummary } from '@/lib/seller-batch';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
+import PendingProvenance, { readPendingProvenance } from '@/components/seller/provenance/PendingProvenance';
 
 function Terms({ value }: { value: unknown }) {
   if (Array.isArray(value)) return <ol className="space-y-2">{value.map((item, index) => <li key={index}><Terms value={item} /></li>)}</ol>;
@@ -42,6 +43,7 @@ export default function PendingActionReview() {
   const submitting = useRef(false);
   const capabilityRequest = useRef(0);
   const data = review?.identity === identity ? review.data : null;
+  const provenance = data ? readPendingProvenance(data.summary) : undefined;
   const batch = data && (isSellerBatchSummary(data.summary) || isSellerSingleSummary(data.summary)) ? data.summary : null;
   const [capability, setCapability] = useState<{ identity: string; admission: unknown } | null>(null);
   const [capabilityTick, setCapabilityTick] = useState(0);
@@ -124,7 +126,7 @@ export default function PendingActionReview() {
 
   const decide = async (decision: 'confirm' | 'decline') => {
     if (!data || data.status !== 'pending_review' || submitting.current || Date.parse(data.expires_at) <= Date.now()) return;
-    if (decision === 'confirm' && (!admitted || kind || !hasRequiredReviewContent(data.summary))) return;
+    if (decision === 'confirm' && (provenance === null || !admitted || kind || !hasRequiredReviewContent(data.summary, !!provenance))) return;
     submitting.current = true;
     setBusy(true);
     try {
@@ -163,7 +165,7 @@ export default function PendingActionReview() {
 
   const notFound = !valid || kind === 'not_found';
   const expired = kind === 'changed' || data?.status === 'expired' || (data?.status === 'pending_review' && Date.parse(data.expires_at) <= Date.now());
-  const contentUnavailable = kind === 'summary_unavailable' || data?.error_code === 'SUMMARY_CONTENT_UNAVAILABLE' || (!!data && !hasRequiredReviewContent(data.summary));
+  const contentUnavailable = kind === 'summary_unavailable' || data?.error_code === 'SUMMARY_CONTENT_UNAVAILABLE' || (!!data && !hasRequiredReviewContent(data.summary, !!provenance));
   const actionable = data?.status === 'pending_review' && !expired && !notFound && kind !== 'unavailable' && !checkoutRefusal;
 
   return <main className="mx-auto max-w-xl space-y-6 px-6 py-16">
@@ -180,7 +182,9 @@ export default function PendingActionReview() {
             <div><dt className="font-medium">What confirming will do</dt><dd className="whitespace-pre-wrap">{typeof data.summary.effect === 'string' ? data.summary.effect : 'Unavailable'}</dd></div>
           </dl>
           <h2 className="text-lg font-semibold">Binding terms</h2>
-          <Terms value={data.summary.binding_terms ?? 'Unavailable'} />
+          <PendingProvenance summary={data.summary} card={provenance}>
+            <Terms value={data.summary.binding_terms ?? 'Unavailable'} />
+          </PendingProvenance>
           {safeLicenseUrl(data.summary.license_url) && <p><a href={data.summary.license_url} target="_blank" rel="noopener noreferrer" className="font-medium text-[#3F51B5] underline">
             {typeof data.summary.license_name === 'string' ? data.summary.license_name : 'Licence'}{typeof data.summary.license_version === 'string' ? ` (version ${data.summary.license_version})` : ''} — Read licence terms
           </a></p>}
@@ -200,13 +204,13 @@ export default function PendingActionReview() {
         {data?.status === 'failed' && !checkoutRefusal && <p role="alert">This request could not be completed. Ask your assistant for a new request.</p>}
         {expired && <p role="alert">This request expired or its terms changed. Ask your assistant for a new request.</p>}
         {kind === 'unavailable' && <p role="alert">This request is temporarily unavailable. Please reload to check its status.</p>}
-        {contentUnavailable && <p role="alert">Required request details are missing. Confirmation is disabled. Ask your assistant for a new request with complete app, time, effect and terms.</p>}
+        {contentUnavailable && provenance !== null && <p role="alert">Required request details are missing. Confirmation is disabled. Ask your assistant for a new request with complete app, time, effect and terms.</p>}
         {seller && data?.status === 'pending_review' && !admitted && <p role="alert">Seller confirmation is disabled while current capability is off or unavailable.</p>}
         {['company_login', 'login', 'second_factor', 'enrollment'].includes(kind) && <p role="alert">Please refresh the page and try again.</p>}
         {actionable && <>
-          <p className="font-medium">Only confirm if you asked for this.</p>
+          {provenance !== null && <p className="font-medium">Only confirm if you asked for this.</p>}
           <div className="flex gap-3">
-            <button type="button" disabled={busy || !!kind || contentUnavailable || !admitted} onClick={() => decide('confirm')} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white font-medium disabled:opacity-50">Confirm</button>
+            {provenance !== null && <button type="button" disabled={busy || !!kind || contentUnavailable || !admitted} onClick={() => decide('confirm')} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white font-medium disabled:opacity-50">Confirm</button>}
             <button type="button" disabled={busy} onClick={() => decide('decline')} className="rounded-lg border border-gray-300 px-5 py-2.5 font-medium disabled:opacity-50">Decline</button>
           </div>
           {busy && <p role="status">Saving your decision…</p>}

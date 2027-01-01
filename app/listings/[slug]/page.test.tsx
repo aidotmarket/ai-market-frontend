@@ -20,7 +20,7 @@ import { ListingUnavailable } from '@/lib/listing-http-status';
 import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
-import {LISTING_DATA_HEADER, LISTING_HASH_COUNT_HEADER} from '@/lib/listing-http-status';
+import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
 import { listingMetaDescription } from '@/lib/listingSeo';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 import { fullCard, unknownField } from '@/tests/provenanceFixture';
@@ -795,10 +795,9 @@ describe('provenance on a buyer listing', () => {
     for (const provenance_card of [fullCard, unknownField]) {
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...listing, provenance_card })));
       const response = await middleware(new NextRequest(`https://ai.market/listings/${listing.slug}`, {
-        headers: { [LISTING_HASH_COUNT_HEADER]: '5000' },
+        headers: { 'x-aim-listing-hash-count': '5000' },
       }),
         { waitUntil: vi.fn() } as unknown as NextFetchEvent);
-      expect(response.headers.get(`x-middleware-request-${LISTING_HASH_COUNT_HEADER}`)).toBeNull();
       const snapshot = response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
       expect(decodeURIComponent(snapshot)).not.toContain('private-value');
       vi.mocked(headers).mockResolvedValue(new Headers({ [LISTING_DATA_HEADER]: snapshot }));
@@ -807,11 +806,11 @@ describe('provenance on a buyer listing', () => {
     }
   });
 
-  it('validates all 5,000 hashes before forwarding only the first 100 and the total', async () => {
+  it('uses the public hash total and drops oversized cards in middleware', async () => {
     vi.stubEnv('API_URL', 'https://backend.example');
     const hashes = Array.from({ length: 5000 }, (_, index) => index.toString(16).padStart(64, '0'));
     const provenance_card = {
-      ...fullCard, platform_checked_facts: { ...fullCard.platform_checked_facts, file_hashes: hashes },
+      ...fullCard, platform_checked_facts: { ...fullCard.platform_checked_facts, file_hashes: hashes.slice(0, 100), file_hashes_total: 5000 },
     };
     const fetch = vi.fn(async () => Response.json({ ...listing, provenance_card }));
     vi.stubGlobal('fetch', fetch);
@@ -819,20 +818,17 @@ describe('provenance on a buyer listing', () => {
     const event = { waitUntil: vi.fn() } as unknown as NextFetchEvent;
     const response = await middleware(request, event);
     const snapshot = response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
-    const total = response.headers.get(`x-middleware-request-${LISTING_HASH_COUNT_HEADER}`)!;
     expect(snapshot.length).toBeLessThan(16_384);
     expect(JSON.parse(decodeURIComponent(snapshot)).provenance_card.platform_checked_facts.file_hashes).toEqual(hashes.slice(0, 100));
-    expect(total).toBe('5000');
-    vi.mocked(headers).mockResolvedValue(new Headers({ [LISTING_DATA_HEADER]: snapshot, [LISTING_HASH_COUNT_HEADER]: total }));
+    vi.mocked(headers).mockResolvedValue(new Headers({ [LISTING_DATA_HEADER]: snapshot }));
     const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
     const html = renderToStaticMarkup(page);
-    expect(html).toContain('Showing the first 100 of 5,000 file hashes. Download JSON for the full list.');
+    expect(html).toContain('Showing 100 of 5,000 file hashes. Download the procurement sheet for the full list.');
     expect(html).toContain(hashes[99]);
     expect(html).not.toContain(hashes[100]);
     expect(fetch).toHaveBeenCalledOnce();
-    hashes[4999] = 'invalid';
+    provenance_card.platform_checked_facts.file_hashes.push(hashes[100]);
     const invalid = await middleware(request, event);
-    expect(invalid.headers.get(`x-middleware-request-${LISTING_HASH_COUNT_HEADER}`)).toBeNull();
     expect(decodeURIComponent(invalid.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!)).not.toContain('provenance_card');
   });
 });

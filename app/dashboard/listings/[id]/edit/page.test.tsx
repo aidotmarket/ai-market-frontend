@@ -8,6 +8,10 @@ import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
 import { publicListingPriceCopy } from '@/lib/public-listing-price';
 import { useAuthStore } from '@/store/auth';
+import { api } from '@/api/client';
+import * as provenance from '@/api/sellerProvenance';
+import { ai, card, empty, receipt } from '@/tests/sellerProvenanceFixture';
+import { copy } from '@/components/seller/provenance/copy';
 
 const routerPush = vi.hoisted(() => vi.fn());
 const router = vi.hoisted(() => ({ push: routerPush }));
@@ -65,6 +69,57 @@ const publishedSaveModes = [
 const amountFormat = 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators.';
 
 describe('EditListingPage', () => {
+  it.each([null, 'version-1'])('targets the published listing using version %s when available', async version => {
+    const initial = useAuthStore.getInitialState();
+    useAuthStore.setState({ user: { id: 'seller' } as never, token: 'token' });
+    const read = vi.spyOn(provenance, 'readProvenance').mockResolvedValue(empty);
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, listing_version_id: version });
+    try {
+      render(<EditListingPage />);
+      await screen.findByText('Provenance & Rights');
+      expect(read).toHaveBeenCalledWith(version
+        ? { kind: 'listing_version', listing_version_id: version }
+        : { kind: 'legacy_listing', listing_id: 'listing-1' }, expect.any(AbortSignal));
+    } finally {
+      cleanup();
+      useAuthStore.setState(initial, true);
+    }
+  });
+
+  it.each(['draft', 'confirmed card'])('opens a version-only %s and confirms against that version', async kind => {
+    const initial = useAuthStore.getInitialState();
+    useAuthStore.setState({ user: { id: 'seller' } as never, token: 'token' });
+    const target = { kind: 'listing_version', listing_version_id: '720f9390-4b54-4b0e-bb46-c60146b87c8c' };
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, listing_version_id: target.listing_version_id });
+    const data = kind === 'draft'
+      ? { ...empty, latest_ai_draft: { ...ai.latest_ai_draft, target } }
+      : { ...empty, latest_confirmed_card: { ...card, target, card_sha256: receipt.expected_card_sha256, attested_at: '2026-01-01T00:00:00Z' } };
+    vi.spyOn(api, 'get').mockImplementation(async url => {
+      if (url !== '/seller/provenance') throw new Error('Unavailable');
+      return { data };
+    });
+    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: receipt });
+    try {
+      render(<EditListingPage />);
+      const editor = within(await screen.findByRole('region', { name: copy.title[0] }));
+      if (kind === 'confirmed card') fireEvent.click(editor.getByRole('button', { name: copy.edit[0] }));
+      expect(editor.getByDisplayValue(card.seller_notes!)).toBeTruthy();
+      for (const radio of editor.getAllByRole('radio', { name: copy.no[0] })) fireEvent.click(radio);
+      fireEvent.change(editor.getByLabelText(copy.entity_jurisdiction[0]), { target: { value: 'ES' } });
+      fireEvent.click(editor.getByLabelText(copy.confirmed_export_lawful[0]));
+      fireEvent.change(editor.getByLabelText(copy.rights_attestation_status[0]), { target: { value: 'self_attested' } });
+      fireEvent.click(editor.getByRole('button', { name: copy.preview[0] }));
+      fireEvent.click(await editor.findByRole('checkbox'));
+      fireEvent.click(editor.getByRole('button', { name: copy.confirm[0] }));
+      await editor.findByText(copy.confirmed[0]);
+      const confirm = post.mock.calls.find(([url]) => url === '/seller/provenance/confirm');
+      expect(confirm?.[1]).toHaveProperty('target', target);
+    } finally {
+      cleanup();
+      useAuthStore.setState(initial, true);
+    }
+  });
+
   beforeEach(() => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     gatewaySource.mockReset().mockReturnValue(null);
@@ -494,6 +549,34 @@ describe('EditListingPage', () => {
       await waitFor(() => expect(toast).toHaveBeenCalledExactlyOnceWith(LISTING_ACTION_FALLBACK, 'error'));
       expect(log).toHaveBeenCalledExactlyOnceWith('Listing action failed', error);
     } finally { log.mockRestore(); }
+  });
+
+  it('keeps publication usable with a malformed card read and validation error', async () => {
+    const initial = useAuthStore.getInitialState();
+    useAuthStore.setState({ user: { id: 'seller' } as never, token: 'token' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const get = vi.spyOn(api, 'get').mockImplementation(async url => {
+      if (url !== '/seller/provenance') throw new Error('Unavailable');
+      return { data: { ...empty, latest_ai_draft: {} } };
+    });
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+    listingsApi.publishListing.mockRejectedValueOnce({
+      isAxiosError: true, response: { status: 422, data: { detail: [{ loc: {} }] } },
+    });
+    try {
+      render(<EditListingPage />);
+      const publish = await screen.findByRole<HTMLButtonElement>('button', { name: 'Publish' });
+      await waitFor(() => expect(get).toHaveBeenCalledWith('/seller/provenance', expect.anything()));
+      expect(screen.queryByText('Provenance & Rights')).toBeNull();
+      fireEvent.click(publish);
+      await waitFor(() => expect(toast).toHaveBeenCalled());
+      expect(publish.disabled).toBe(false);
+      fireEvent.click(publish);
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing published', 'success'));
+    } finally {
+      cleanup();
+      useAuthStore.setState(initial, true);
+    }
   });
 
   it('shows Publish and not Unpublish for unlisted listings, then marks publish success locally', async () => {

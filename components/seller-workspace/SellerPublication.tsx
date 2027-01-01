@@ -19,6 +19,7 @@ import axios from 'axios';
 import {readPublication,publishListing,type PublicationReceipt,type PublicationState} from '@/api/sellerListingPublication';
 import {belowPublicListingFloor,publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
+import {publicationRefusal} from '@/components/seller/provenance/SellerProvenance';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
 import {aiUseModeDisplaySummary,hasEvaluationOnlySelection,isCompleteLicenseSelection,licenseSelectionInvalid,LICENSE_SELECTION_INVALID} from '@/api/listingLicenses';
 import {useEvaluationOnlyLicenceCapability,useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
@@ -42,7 +43,8 @@ export default function SellerPublication({connection,approval,firstPublicationP
   useEffect(() => { setAccepted(false); }, [binding]);
   const consentMissing = requiresConsent && (!accepted || paused);
   const amendment = !!approval.sample_amendment;
-  const priceCopy=publicListingPriceCopy[useAllAILocale()];
+  const locale=useAllAILocale();
+  const priceCopy=publicListingPriceCopy[locale];
   const priceReadOnly=amendment || !!approval.base_listing_version_id;
   const priceBlocked=!priceReadOnly && belowPublicListingFloor(firstPublicationPrice ?? '');
   const resolvePreparation = !!approval.draft_id && (!amendment || !!approval.license_selection);
@@ -139,7 +141,10 @@ export default function SellerPublication({connection,approval,firstPublicationP
       const refusal=amendment ? sampleAmendmentLicenceRefusal(failure) : undefined;
       const identityFailure=legalIdentityFailure(failure);
       const priceRefusal=publicPriceRefusal(failure,priceCopy,priceReadOnly ? 'readOnly' : 'editable');
-      if (licenseSelectionInvalid(failure)) {
+      const provenance = publicationRefusal(failure, locale === 'zh-Hans');
+      if (provenance) {
+        setPublicationUnresolved(false);setError(provenance);
+      } else if (licenseSelectionInvalid(failure)) {
         setPublicationUnresolved(false);setError(LICENSE_SELECTION_INVALID);
       } else if(priceRefusal) {
         setPublicationUnresolved(false);
