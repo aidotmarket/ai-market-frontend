@@ -53,8 +53,10 @@ function readCurrent(key:string):StoredSession|null|undefined {
   const mine=known.get(key);
   if (mine===null) return null;
   if (!mine) return readSession(key);
-  if (!mine.stored) return mine.value;
+  if (!mine.stored && (!mine.value.request_id || mine.value.outcome==='completed')) return mine.value;
   const stored=readSession(key);
+  // A failed read before a write may have hidden another tab's completion.
+  if (!mine.stored) return stored?.outcome==='completed' ? stored : mine.value;
   if (stored===null) return null;
   return mine.value.request_id ? stored : mine.value;
 }
@@ -205,6 +207,8 @@ async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeR
   if (value.request_id && value.outcome!=='completed' && result.state!=='recorded') {
     if (result.state==='dropped') keepRefusedReport(value,result);
   } else if (result.state!=='later' || value.tries>=MAX_TRIES) endSession(key,value);
+  // The attempt was saved before sending. Another tab may already have advanced or ended it.
+  else if (value.request_id && known.get(key)?.stored) return result;
   else if (known.has(key)) storeKnown(value);
   // A record from an earlier visit or another tab: if it cannot be updated, this visit sends it again from memory.
   else if (!writeSession(value)) { removeSession(key);known.set(key,{value,stored:false}); }
