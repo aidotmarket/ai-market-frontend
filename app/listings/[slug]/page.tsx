@@ -1,4 +1,4 @@
-import {LISTING_HASH_COUNT_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
+import {LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
@@ -43,7 +43,7 @@ import { isListingLicenseDetails } from '@/lib/listingLicense';
 import { fetchListingForRequest, forwardedListing } from './listingRequest';
 import { canonicalListingRedirect, listingMetaDescription, listingSeoTitle } from '@/lib/listingSeo';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
-import { DISPLAY_HASH_LIMIT, readProvenanceCard } from '@/lib/provenanceCard';
+import { readProvenanceCard } from '@/lib/provenanceCard';
 import ListingTabs from './ListingTabs';
 import ProvenanceRights from './ProvenanceRights';
 
@@ -239,10 +239,6 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       (listing.publisher != null && 'schema_version' in listing.publisher && listing.publisher.schema_version === 'seller-presentation-v1'));
 
   const card = readProvenanceCard(listing);
-  const hashes = card?.platform_checked_facts.file_hashes ?? [];
-  const forwardedCount = Number(requestHeaders.get(LISTING_HASH_COUNT_HEADER));
-  const hashCount = snapshot && hashes.length === DISPLAY_HASH_LIMIT && Number.isSafeInteger(forwardedCount)
-    ? Math.max(forwardedCount, hashes.length) : hashes.length;
   const documentation = <ListingDocumentation documents={documents}/>;
   // Always rendered: the stable target for links to the public listing details.
   const details = (
@@ -415,7 +411,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 </h2>
                 {licence}{legacyLicence}
               </>}
-              provenance={<ProvenanceRights listingId={listing.id} slug={listing.slug} hashCount={hashCount} card={{
+              provenance={<ProvenanceRights listingId={listing.id} slug={listing.slug} card={{
                 source_and_creation: card.source_and_creation,
                 privacy_and_consent: card.privacy_and_consent,
                 model_weight_and_commercial_rights: card.model_weight_and_commercial_rights,
@@ -425,7 +421,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                   rights_assurance_label: card.seller_declaration.rights_assurance_label,
                   seller_notes: card.seller_declaration.seller_notes,
                 },
-                platform_checked_facts: { ...card.platform_checked_facts, file_hashes: hashes.slice(0, DISPLAY_HASH_LIMIT) },
+                platform_checked_facts: card.platform_checked_facts,
                 completeness_state: card.completeness_state,
                 enterprise_procurement_ready: card.enterprise_procurement_ready,
               }} />}

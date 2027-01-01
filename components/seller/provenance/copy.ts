@@ -108,6 +108,8 @@ export const copy = {
   humanError: ['For human-only data, choose No or Not stated for model output.', '仅含人工数据时，请将模型输出设为“否”或“未说明”。'],
   save: ['Save draft', '保存草稿'],
   saved: ['Draft saved. Confirm the card to submit it for review.', '草稿已保存。请确认卡片以提交审核。'],
+  previewUnavailable: ['The preview could not be loaded. Try again.', '无法加载预览，请重试。'],
+  pendingUnavailable: ['The provenance details cannot be displayed. Please confirm from the listing page.', '无法显示来源详情，请在商品页面确认。'],
   preview: ['Preview card', '预览卡片'],
   renew: ['Create a new preview', '重新生成预览'],
   edit: ['Change answers', '修改回答'],

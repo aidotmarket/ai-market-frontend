@@ -1,7 +1,5 @@
 import publicSchema from '@/public/schemas/provenance-card-public.v1.json';
 
-export const DISPLAY_HASH_LIMIT = 100;
-
 // Only the v1 schemas’ structural keywords are supported. Seller cross-field checks run separately.
 type Rule = {
   type?: string | string[];
@@ -52,7 +50,7 @@ export function matchesProvenanceFields(rule: Rule, value: unknown): boolean {
         value.every(item => matchesProvenanceFields(rule.items!, item));
     case 'integer':
       return typeof value === 'number' && Number.isInteger(value) &&
-        value >= rule.minimum! && value <= rule.maximum!;
+        value >= (rule.minimum ?? -Infinity) && value <= (rule.maximum ?? Infinity);
     case 'boolean':
       return typeof value === 'boolean';
     case 'string': {
@@ -109,6 +107,7 @@ export interface ProvenanceCard {
   };
   platform_checked_facts: {
     file_hashes: string[];
+    file_hashes_total?: number;
     schema_row_scan_status: 'verified' | 'not_run';
     verified_org_domain: string | null;
     license_signature_verified: boolean;

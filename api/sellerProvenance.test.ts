@@ -63,7 +63,14 @@ it('requires a first-party session to confirm', async () => {
   expect(post).not.toHaveBeenCalled();
 });
 
-it.each([{ expected_card_sha256: 'bad' }, { preview_token: '' }, { expires_at: 'unknown' }])(
+it('accepts a preview with only the token, expected hash and public card', async () => {
+  const { expires_at: _expiry, ...data } = receipt;
+  vi.spyOn(api, 'post').mockResolvedValue({ data });
+  expect(await previewProvenance(card)).toEqual(data);
+});
+
+it.each([{ expected_card_sha256: 'bad' }, { preview_token: '' }, { expires_at: 'unknown' },
+  { public_card: undefined }, { public_card: {} }])(
   'rejects malformed preview data %o', async invalid => {
     vi.spyOn(api, 'post').mockResolvedValue({ data: { ...receipt, ...invalid } });
     await expect(previewProvenance(card)).rejects.toThrow('Invalid provenance preview');

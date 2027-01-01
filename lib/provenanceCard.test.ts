@@ -11,7 +11,7 @@ import { readProvenanceCard } from './provenanceCard';
 it.each([
   ['draft', 'a61ea8b51bdd036bd377f3451c08318347f7045434c89fcd95d1077b7009e01b'],
   ['confirm', 'b584abaceacb690a155cf56ad3669f57660945d9bc83161f7a35587167732fca'],
-  ['public', '54a37954f96769f338c9165b5b55e37d8882d3822e27134b96a364410806f55a'],
+  ['public', '7c49b520a96ef73cf69df8092e4a45f0178e6a912a6c71505e88fd8ca51fdf40'],
 ])('publishes the pinned %s schema as JSON on the apex host', async (kind, digest) => {
   const path = `/schemas/provenance-card-${kind}.v1.json`;
   const url = `https://ai.market${path}`;
@@ -30,6 +30,13 @@ it('accepts public cards with and without the optional UUID, including nulls and
     ...fullCard, source_and_creation: { ...fullCard.source_and_creation, synthetic_share_pct: 0 },
     seller_declaration: { ...fullCard.seller_declaration, seller_notes: '😀'.repeat(500) },
   }]) expect(readProvenanceCard({ provenance_card: card })).toEqual(card);
+});
+
+it('accepts an optional nonnegative integer hash total without an upper bound', () => {
+  for (const total of [0, 5000, -1, 1.5, null, '5000']) {
+    const card = { ...fullCard, platform_checked_facts: { ...fullCard.platform_checked_facts, file_hashes_total: total } };
+    expect(readProvenanceCard({ provenance_card: card })).toEqual(total === 0 || total === 5000 ? card : null);
+  }
 });
 
 it('fails closed on absent, extra and missing fields at every object level', () => {

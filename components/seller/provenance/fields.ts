@@ -1,4 +1,5 @@
 import { safetyKeys, type Draft, type Completed, type Target } from '@/api/sellerProvenance';
+import type { ProvenanceCard } from '@/lib/provenanceCard';
 import { SELLER_COUNTRIES } from '@/api/sellerLegalIdentityCountries';
 import { copy, type TextKey } from './copy';
 
@@ -31,9 +32,10 @@ export function optionLabel(field: Field, value: string): TextKey {
   return Object.hasOwn(copy, value) ? value as TextKey : 'unspecified';
 }
 
-export function toAnswers(card: Draft): Answers {
+export function toAnswers(card: Draft | ProvenanceCard): Answers {
   const source = card.source_and_creation;
   const privacy = card.privacy_and_consent;
+
   const fresh = card.freshness_and_exposure;
   const answers: Answers = {
     origin_kind: source.origin_kind,
@@ -42,20 +44,26 @@ export function toAnswers(card: Draft): Answers {
     frontier_model_mixing: source.frontier_model_mixing,
     frontier_model_families: source.frontier_model_families.join(', '),
     privacy_consent_status: privacy.privacy_consent_status,
-    entity_jurisdiction: privacy.entity_jurisdiction ?? undefined,
-    export_attestation: privacy.export_attestation ?? undefined,
     collection_window_start: fresh.collection_window_start ?? undefined,
     collection_window_end: fresh.collection_window_end ?? undefined,
     refresh_cadence: fresh.refresh_cadence,
     public_web_exposure: fresh.public_web_exposure,
     contamination_attestation: fresh.contamination_attestation,
     benchmark_exclusions: fresh.benchmark_exclusions.join('\n'),
-    rights_attestation_status: card.rights_attestation_status,
-    rights_evidence_ref: card.rights_evidence_ref ?? undefined,
-    seller_notes: card.seller_notes ?? undefined,
   };
+  if (!('target' in card)) {
+    return {
+      ...answers, rights_attestation_status: card.seller_declaration.rights_attestation_status,
+      seller_notes: card.seller_declaration.seller_notes ?? undefined,
+    };
+  }
+  answers.rights_attestation_status = card.rights_attestation_status;
+  answers.seller_notes = card.seller_notes ?? undefined;
+  answers.rights_evidence_ref = card.rights_evidence_ref ?? undefined;
+  answers.entity_jurisdiction = card.privacy_and_consent.entity_jurisdiction ?? undefined;
+  answers.export_attestation = card.privacy_and_consent.export_attestation ?? undefined;
   for (const key of safetyKeys) {
-    const value = privacy.safety_declarations?.[key];
+    const value = card.privacy_and_consent.safety_declarations?.[key];
     if (typeof value === 'boolean') answers[key] = value ? 'yes' : 'no';
   }
   return answers;

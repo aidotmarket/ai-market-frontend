@@ -15,8 +15,7 @@ afterEach(() => {
 });
 
 function show(card = fullCard) {
-  return render(<ProvenanceRights card={card} listingId={listingId} slug="retail-sales"
-    hashCount={card.platform_checked_facts.file_hashes.length} />);
+  return render(<ProvenanceRights card={card} listingId={listingId} slug="retail-sales" />);
 }
 
 function value(label: string) {

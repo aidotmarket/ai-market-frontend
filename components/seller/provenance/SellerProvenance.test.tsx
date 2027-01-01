@@ -204,12 +204,18 @@ it('keeps unsaved data on a failed draft request and allows the seller to cancel
 it('uses the server projection of the notes and keeps private details out of the public preview', async () => {
   mocks.preview.mockResolvedValueOnce({ ...receipt, public_card: {
     ...fullCard, seller_declaration: { ...fullCard.seller_declaration, seller_notes: 'Public summary' },
+    source_and_creation: { ...fullCard.source_and_creation, frontier_model_families: ['public-family'] },
+    freshness_and_exposure: { ...fullCard.freshness_and_exposure, benchmark_exclusions: ['Public benchmark'] },
   } });
   await start();
   fill();
   set('seller_notes', 'Unscrubbed text');
   await preview();
   expect(screen.getByText('Public summary')).toBeTruthy();
+  expect(screen.getByText('public-family')).toBeTruthy();
+  expect(screen.getByText('Public benchmark')).toBeTruthy();
+  expect(screen.getByText(copy.consent_backed[0])).toBeTruthy();
+  expect(screen.getByText(copy.documented[0])).toBeTruthy();
   expect(screen.queryByText('Unscrubbed text')).toBeNull();
   expect(screen.getByText(fullCard.model_weight_and_commercial_rights.license_sha256)).toBeTruthy();
   expect(screen.getByText(copy.green_eligible[0])).toBeTruthy();
@@ -261,9 +267,12 @@ it('invalidates preview and consent on edit, preserving changes across token rot
   expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Local edits');
   mocks.preview.mockRejectedValueOnce(new Error('offline'));
   click('preview');
-  await screen.findByText(copy.failure[0]);
+  await screen.findByText(copy.previewUnavailable[0]);
   expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Local edits');
-  await preview();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: copy.confirm[0] })).toBeNull();
+  click('retry');
+  await screen.findByText(copy.publicView[0]);
   expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
   expect(mocks.preview).toHaveBeenCalledTimes(3);
   expect(localStorage.length).toBe(0);

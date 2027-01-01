@@ -159,7 +159,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
     setChecked(false);
   }
   useEffect(() => {
-    if (!preview || busy) return;
+    if (!preview?.receipt.expires_at || busy) return;
     const timer = setTimeout(() => {
       clearPreview();
       setError(expired);
@@ -268,7 +268,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
         setDirty(true);
       } else if (checked && preview) {
         clearPreview();
-        if (Date.parse(preview.receipt.expires_at) <= Date.now()) {
+        if (preview.receipt.expires_at && Date.parse(preview.receipt.expires_at) <= Date.now()) {
           setError(expired);
           return;
         }
@@ -288,7 +288,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
       }
     } catch (cause) {
       const failure = provenanceError(cause);
-      setError(messages.find(key => key === failure.code) ?? 'failure');
+      setError(messages.find(key => key === failure.code) ?? (action === 'preview' ? 'previewUnavailable' : 'failure'));
       if (failure.code === 'missing') setMissing(missingFields(failure.missing));
       if (failure.code === reviewRequired || failure.code === blocked) refresh();
     } finally {
@@ -332,7 +332,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
     </button> :
       <fieldset disabled={busy || assisting} className="min-w-0 space-y-5">
         {preview ? <>
-          <CardDetails card={preview.card} {...{ zh, state, listingTitle }} preview={preview.receipt} />
+          <CardDetails card={preview.card} {...{ zh, listingTitle }} publicCard={preview.receipt.public_card} />
           <label className="flex items-start gap-3 rounded-lg border border-gray-200 p-4">
             <input type="checkbox" className="mt-1 size-5 shrink-0 accent-indigo-700" checked={checked}
               onChange={event => setChecked(event.target.checked)} />
@@ -351,7 +351,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
             missingFields={draftMissing} showProgress={error !== 'missing'} />
           <div className="flex flex-wrap gap-3">
             <button type="button" className={secondary} onClick={() => submit('save')}>{t('save')}</button>
-            <button type="button" className={primary} onClick={() => submit('preview')}>{t('preview')}</button>
+            <button type="button" className={primary} onClick={() => submit('preview')}>{t(error === 'previewUnavailable' ? 'retry' : 'preview')}</button>
           </div>
         </>}
       </fieldset>}

@@ -18,7 +18,7 @@ export function safeLicenseUrl(value: unknown): value is string {
   } catch { return false; }
 }
 
-export function hasRequiredReviewContent(summary: Record<string, unknown>): boolean {
+export function hasRequiredReviewContent(summary: Record<string, unknown>, hasProvenanceCard = false): boolean {
   if (summary.summary_type === 'seller_single_v1') return isSellerSingleSummary(summary);
   if (summary.summary_type === 'seller_batch_v1') return isSellerBatchSummary(summary);
   if (summary.summary_type != null) return false;
@@ -27,7 +27,7 @@ export function hasRequiredReviewContent(summary: Record<string, unknown>): bool
     || !Number.isFinite(Date.parse(summary.requested_at))) return false;
   const terms = summary.binding_terms;
   if (!terms || typeof terms !== 'object' || Array.isArray(terms) || !Object.keys(terms).length
-    || !Object.entries(terms).every(([key, value]) => text(key) && text(value))) return false;
+    || !Object.entries(terms).every(([key, value]) => text(key) && (text(value) || (key === 'card' && hasProvenanceCard)))) return false;
   const licenseFields = [summary.license_hash, summary.license_name, summary.license_version, summary.license_url];
   if (LICENSE_ACTIONS.has(String(summary.action)) || licenseFields.some(value => value != null)) {
     if (!text(summary.license_name) || !text(summary.license_version) || !safeLicenseUrl(summary.license_url)

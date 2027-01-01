@@ -375,7 +375,6 @@ export default function EditListingPage() {
     }
   };
 
-  const version = listingVersion || authorityVersion;
   if (loading) {
     return (
       <div className="flex justify-center py-12">
@@ -649,8 +648,8 @@ export default function EditListingPage() {
       <SellerAtAGlance listingId={id} slug={listingSlug} active={!saving} revision={summaryRevision} />
       {account && (data.status === 'published' || data.status === 'unlisted') &&
         <SellerProvenance onDirty={setProvenanceDirty} listingTitle={savedData?.title}
-          legalCountry={legalIdentity?.account === account ? legalIdentity?.country : undefined} target={version
-          ? { kind: 'listing_version', listing_id: id, listing_version_id: version }
+          legalCountry={legalIdentity?.account === account ? legalIdentity?.country : undefined} target={listingVersion
+          ? { kind: 'listing_version', listing_id: id, listing_version_id: listingVersion }
           : { kind: 'legacy_listing', listing_id: id }} />}
 
       {/* Actions */}

@@ -17,7 +17,9 @@
     "enterprise_procurement_ready"
   ],
   "properties": {
-    "schema_version": { "const": "ai_market.provenance_card.v1" },
+    "schema_version": {
+      "const": "ai_market.provenance_card.v1"
+    },
     "source_and_creation": {
       "type": "object",
       "additionalProperties": false,
@@ -29,14 +31,47 @@
         "frontier_model_families"
       ],
       "properties": {
-        "origin_kind": { "enum": ["first_party", "licensed_third_party", "public_source_curated", "synthetic_generated", "mixed", "unspecified"] },
-        "human_synthetic_split": { "enum": ["human_only", "synthetic_only", "hybrid", "unspecified"] },
-        "synthetic_share_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
-        "frontier_model_mixing": { "enum": ["none", "mixed", "synthetic_only", "unspecified"] },
+        "origin_kind": {
+          "enum": [
+            "first_party",
+            "licensed_third_party",
+            "public_source_curated",
+            "synthetic_generated",
+            "mixed",
+            "unspecified"
+          ]
+        },
+        "human_synthetic_split": {
+          "enum": [
+            "human_only",
+            "synthetic_only",
+            "hybrid",
+            "unspecified"
+          ]
+        },
+        "synthetic_share_pct": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "frontier_model_mixing": {
+          "enum": [
+            "none",
+            "mixed",
+            "synthetic_only",
+            "unspecified"
+          ]
+        },
         "frontier_model_families": {
           "type": "array",
           "maxItems": 16,
-          "items": { "type": "string", "pattern": "^[a-z0-9._-]{1,32}$" }
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9._-]{1,32}$"
+          }
         }
       }
     },
@@ -49,9 +84,30 @@
         "eligibility_disclaimer"
       ],
       "properties": {
-        "privacy_consent_status": { "enum": ["no_personal_data", "anonymized_deidentified", "consent_backed", "unspecified"] },
-        "cross_border_eligibility": { "type": ["string", "null"], "enum": ["green_eligible", "amber_reviewed", null] },
-        "eligibility_disclaimer": { "type": "string", "minLength": 1, "maxLength": 400 }
+        "privacy_consent_status": {
+          "enum": [
+            "no_personal_data",
+            "anonymized_deidentified",
+            "consent_backed",
+            "unspecified"
+          ]
+        },
+        "cross_border_eligibility": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "green_eligible",
+            "amber_reviewed",
+            null
+          ]
+        },
+        "eligibility_disclaimer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
       }
     },
     "model_weight_and_commercial_rights": {
@@ -66,12 +122,40 @@
         "license_sha256"
       ],
       "properties": {
-        "ai_rights_scope": { "enum": ["training_allowed", "evaluation_only", "no_ai_training", "unspecified"] },
-        "commercial_training_allowed": { "type": ["boolean", "null"] },
-        "permanent_model_weights_retained": { "type": ["boolean", "null"] },
-        "license_code": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "license_version": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "license_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        "ai_rights_scope": {
+          "enum": [
+            "training_allowed",
+            "evaluation_only",
+            "no_ai_training",
+            "unspecified"
+          ]
+        },
+        "commercial_training_allowed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "permanent_model_weights_retained": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "license_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "license_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "license_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
       }
     },
     "freshness_and_exposure": {
@@ -87,17 +171,61 @@
         "edition_model"
       ],
       "properties": {
-        "collection_window_start": { "type": ["string", "null"], "format": "date" },
-        "collection_window_end": { "type": ["string", "null"], "format": "date" },
-        "contamination_attestation": { "enum": ["disclosed_clean", "holdout_available", "contains_public_benchmarks", "unspecified"] },
+        "collection_window_start": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "collection_window_end": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "contamination_attestation": {
+          "enum": [
+            "disclosed_clean",
+            "holdout_available",
+            "contains_public_benchmarks",
+            "unspecified"
+          ]
+        },
         "benchmark_exclusions": {
           "type": "array",
           "maxItems": 32,
-          "items": { "type": "string", "maxLength": 64 }
+          "items": {
+            "type": "string",
+            "maxLength": 64
+          }
         },
-        "public_web_exposure": { "enum": ["never_public", "partially_public", "public_catalog", "unspecified"] },
-        "refresh_cadence": { "enum": ["one_time", "monthly", "quarterly", "annual", "continuous", "unspecified"] },
-        "edition_model": { "type": ["string", "null"], "maxLength": 64 }
+        "public_web_exposure": {
+          "enum": [
+            "never_public",
+            "partially_public",
+            "public_catalog",
+            "unspecified"
+          ]
+        },
+        "refresh_cadence": {
+          "enum": [
+            "one_time",
+            "monthly",
+            "quarterly",
+            "annual",
+            "continuous",
+            "unspecified"
+          ]
+        },
+        "edition_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        }
       }
     },
     "seller_declaration": {
@@ -112,18 +240,40 @@
         "card_sha256"
       ],
       "properties": {
-        "status": { "const": "seller_confirmed" },
-        "rights_attestation_status": { "enum": ["self_attested", "documented"] },
+        "status": {
+          "const": "seller_confirmed"
+        },
+        "rights_attestation_status": {
+          "enum": [
+            "self_attested",
+            "documented"
+          ]
+        },
         "rights_assurance_label": {
           "enum": [
             "Seller self-attested",
             "Seller-supplied documentation (not independently verified)"
           ]
         },
-        "seller_notes": { "type": ["string", "null"], "maxLength": 500 },
-        "attested_at": { "type": "string", "format": "date-time" },
-        "card_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-        "attestation_id": { "type": "string", "format": "uuid" }
+        "seller_notes": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 500
+        },
+        "attested_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "card_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "attestation_id": {
+          "type": "string",
+          "format": "uuid"
+        }
       }
     },
     "platform_checked_facts": {
@@ -140,16 +290,51 @@
       "properties": {
         "file_hashes": {
           "type": "array",
-          "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
         },
-        "schema_row_scan_status": { "enum": ["verified", "not_run"] },
-        "verified_org_domain": { "type": ["string", "null"], "maxLength": 255 },
-        "license_signature_verified": { "type": "boolean" },
-        "storage_region_proven": { "type": "boolean" },
-        "disclaimer": { "type": "string", "minLength": 1, "maxLength": 400 }
+        "file_hashes_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "schema_row_scan_status": {
+          "enum": [
+            "verified",
+            "not_run"
+          ]
+        },
+        "verified_org_domain": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 255
+        },
+        "license_signature_verified": {
+          "type": "boolean"
+        },
+        "storage_region_proven": {
+          "type": "boolean"
+        },
+        "disclaimer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
       }
     },
-    "completeness_state": { "enum": ["minimal_safety_only", "partial", "complete"] },
-    "enterprise_procurement_ready": { "type": "boolean" }
+    "completeness_state": {
+      "enum": [
+        "minimal_safety_only",
+        "partial",
+        "complete"
+      ]
+    },
+    "enterprise_procurement_ready": {
+      "type": "boolean"
+    }
   }
 }

@@ -2,7 +2,7 @@ import axios, { type AxiosRequestConfig } from 'axios';
 import { api, type OwnedRequest } from './client';
 import { useAuthStore } from '@/store/auth';
 import { sessionCsrf } from '@/lib/session-csrf';
-import { matchesProvenanceFields, type ProvenanceCard } from '@/lib/provenanceCard';
+import { matchesProvenanceFields, readProvenanceCard, type ProvenanceCard } from '@/lib/provenanceCard';
 import draftSchema from '@/public/schemas/provenance-card-draft.v1.json';
 
 export type Target =
@@ -60,9 +60,8 @@ export interface SellerState {
 export interface Preview {
   expected_card_sha256: string;
   preview_token: string;
-  expires_at: string;
-  // Optional server projection, including the public version of any scrubbed notes.
-  public_card?: ProvenanceCard;
+  expires_at?: string;
+  public_card: ProvenanceCard;
 }
 
 const path = '/seller/provenance';
@@ -136,9 +135,10 @@ function previewFields(card: Completed) {
 
 export async function previewProvenance(card: Completed) {
   const { data } = await api.post<Preview>(path + '/preview', previewFields(card), singleAttempt);
-  if (!/^[a-f0-9]{64}$/.test(data?.expected_card_sha256) ||
+  if (typeof data?.expected_card_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.expected_card_sha256) ||
     typeof data.preview_token !== 'string' || data.preview_token.length < 16 || data.preview_token.length > 256 ||
-    !Number.isFinite(Date.parse(data.expires_at))) throw new Error('Invalid provenance preview');
+    (data.expires_at !== undefined && !Number.isFinite(Date.parse(data.expires_at))) ||
+    !readProvenanceCard({ provenance_card: data.public_card })) throw new Error('Invalid provenance preview');
   return data;
 }
 

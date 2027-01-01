@@ -1,7 +1,6 @@
 export type ListingHttpStatus = 204 | 404 | 410 | 451 | 503;
 
 export const LISTING_DATA_HEADER = 'x-aim-listing-data';
-export const LISTING_HASH_COUNT_HEADER = 'x-aim-listing-hash-count';
 export const LISTING_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function listingHttpStatus(status: number): ListingHttpStatus {

@@ -36,21 +36,38 @@ const review = async () => { render(<PendingActionPage />); await screen.findByR
 const noDecisions = () => { expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull(); expect(screen.queryByRole('button', { name: 'Decline' })).toBeNull(); };
 
 it('shows the entire provenance request and uses the existing pending action decision', async () => {
-  const summary = { ...action.summary, action: 'provenance.request_confirm', binding_terms: { card: JSON.stringify(card) } };
+  const summary = { ...action.summary, action: 'provenance.request_confirm', binding_terms: {
+    card, target_kind: target.kind, target_id: target.draft_id, completed_card_sha256: 'a'.repeat(64), originating_channel: 'connector',
+  } };
   mocks.get.mockResolvedValue({ ...action, summary });
   await review();
-  for (const key of safetyKeys) expect(screen.getByText(copy[key][0])).toBeTruthy();
-  expect(screen.getByText(copy.draftListing[0])).toBeTruthy();
-  expect(screen.queryByText(target.draft_id)).toBeNull();
-  expect(screen.getByText('Spain')).toBeTruthy();
-  expect(screen.getByText(copy.confirmed_export_lawful[0])).toBeTruthy();
-  expect(screen.getByText(card.rights_evidence_ref!)).toBeTruthy();
-  expect(screen.getByText(card.seller_notes!)).toBeTruthy();
-  expect(screen.getByText('gpt, claude, gemini, llama')).toBeTruthy();
+  const details = screen.getByText(copy.exactTerms[0]).closest('details')!;
+  expect(details.open).toBe(false);
+  expect(details.textContent).toContain(target.draft_id);
+  const visible = within(screen.getByText(copy.publicView[0]).closest('section')!.parentElement!);
+  for (const key of safetyKeys) expect(visible.getByText(copy[key][0])).toBeTruthy();
+  expect(visible.getByText(copy.draftListing[0])).toBeTruthy();
+  expect(visible.queryByText(target.draft_id)).toBeNull();
+  expect(visible.getByText('Spain')).toBeTruthy();
+  expect(visible.getByText(copy.confirmed_export_lawful[0])).toBeTruthy();
+  expect(visible.getByText(card.rights_evidence_ref!)).toBeTruthy();
+  expect(visible.getByText(card.seller_notes!)).toBeTruthy();
+  expect(visible.getByText('gpt, claude, gemini, llama')).toBeTruthy();
   expect(mocks.decide).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
   expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'confirm', action.summary_hash);
 });
+it.each([undefined, '{', { ...card, seller_notes: 42 }])('allows only decline for unreadable provenance %o', async value => {
+  const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
+    card, provenance_card: card, binding_terms: { card: value, provenance_card: card } };
+  mocks.get.mockResolvedValue({ ...action, summary });
+  render(<PendingActionPage />);
+  await screen.findByText(copy.pendingUnavailable[0]);
+  expect(screen.queryByRole('button', { name: 'Confirm' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Decline' }));
+  expect(mocks.decide).toHaveBeenCalledWith(action.id, token, 'decline', action.summary_hash);
+});
+
 it('uses the listing title in a provenance action without displaying version or listing IDs', async () => {
   const version = { kind: 'listing_version', listing_id: target.draft_id, listing_version_id: '720f9390-4b54-4b0e-bb46-c60146b87c8c' };
   const summary = { ...action.summary, action: 'aim.provenance.request_confirm',
