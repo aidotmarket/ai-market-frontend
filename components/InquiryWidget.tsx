@@ -17,6 +17,7 @@ import { useConversationPoll } from '@/hooks/useConversationPoll';
 import ConversationThread from '@/components/ConversationThread';
 import type { ConversationDetail, ConversationMessage } from '@/types';
 import { mergeConversationMessages } from '@/lib/conversationMessages';
+import { useEvaluationQuestion } from '@/components/listings/BuyerListingDisplay';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
@@ -73,6 +74,8 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
 
   const [question, setQuestion] = useState(initialQuestion ?? '');
   const draftRevision = useRef(0);
+  const questionField = useRef<HTMLTextAreaElement>(null);
+  const replyField = useRef<HTMLInputElement>(null);
   const [sellerChoice, setSellerChoice] = useState<string | null>(null);
   const [restoredQuestion, setRestoredQuestion] = useState<string | null>(null);
   const blockedQuestions = useRef(new Set<string>());
@@ -228,6 +231,17 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       && anonymousAbortRef.current?.question !== question.trim()
       ? { scope: { listingId, destination: scope.destination }, question } : undefined
   ), [current, listingId, question, scope.destination]);
+
+  function editQuestion(text: string) {
+    draftRevision.current += 1;
+    setQuestion(text);
+    setSellerChoice(null);
+  }
+  useEvaluationQuestion(
+    conversation ? replyField : questionField,
+    conversation ? setReplyText : editQuestion,
+    !conversation || (!replying && !accepted),
+  );
 
   // Poll for new messages after submission
   const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
@@ -585,6 +599,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         {replyError && <p role="alert">{replyError}</p>}
         <div className="flex gap-2">
           <input
+            ref={replyField}
             type="text"
             disabled={replying || !!accepted}
             value={replyText}
@@ -608,8 +623,8 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         {question && <div className="mt-3 rounded-lg border border-gray-200 p-3 text-sm">
           <label className="block">
             {recovery.unsentQuestion}
-            <textarea value={question} autoComplete="off" className="block w-full rounded border p-2"
-              onChange={event => setQuestion(event.target.value)} />
+            <textarea ref={questionField} value={question} autoComplete="off" className="block w-full scroll-mt-32 rounded border p-2"
+              onChange={event => editQuestion(event.target.value)} />
           </label>
           <button type="button" className="min-h-11 underline" onClick={() => setQuestion('')}>{recovery.cancel}</button>
         </div>}
@@ -654,11 +669,12 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         </div>
       )}
       <textarea
+        ref={questionField}
         aria-label="Your question"
         aria-describedby="listing-question-guidance"
         value={question}
         autoComplete="off"
-        onChange={(e) => { draftRevision.current += 1; setQuestion(e.target.value); setSellerChoice(null); }}
+        onChange={event => editQuestion(event.target.value)}
         placeholder="What would you like to know about this dataset?"
         rows={3}
         className="w-full scroll-mt-32 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5] focus:border-transparent resize-none"

@@ -35,6 +35,27 @@ describe('getMarketplaceCategories', () => {
     ]);
   });
 
+  it('sums matching labels and filters by the canonical slug even for legacy-only facets', () => {
+    const categories = getMarketplaceCategories({
+      'Life Sciences / Structural Biology': 3,
+      'Healthcare & Life Sciences': 2,
+      'healthcare-life-sciences': 4,
+      science: 8,
+    });
+    expect(categories.map(({name, value, count}) => ({name, value, count}))).toEqual([
+      {name: 'Healthcare & Life Sciences', value: 'healthcare-life-sciences', count: 9},
+      {name: 'Environmental & Climate', value: 'environmental-climate', count: 8},
+    ]);
+  });
+
+  it('keeps distinct unknown filter values even when their labels match', () => {
+    const categories = getMarketplaceCategories({'future-category': 5, future_category: 2});
+    expect(categories.map(({name, value, count}) => ({name, value, count}))).toEqual([
+      {name: 'Future category', value: 'future-category', count: 5},
+      {name: 'Future category', value: 'future_category', count: 2},
+    ]);
+  });
+
   it('uses the one full static catalog when facet data is unavailable', () => {
     const categories = getMarketplaceCategories(null);
 
@@ -51,18 +72,21 @@ describe('getMarketplaceCategories', () => {
 });
 
 it.each([
-  ['financial-data', 'Financial data'],
-  ['alternative-data', 'Alternative data'],
-  ['consumer-retail', 'Consumer & retail'],
-  ['healthcare-life-sciences', 'Healthcare & life sciences'],
-  ['geospatial-location', 'Geospatial & location'],
-  ['environmental-climate', 'Environmental & climate'],
-  ['technology-web', 'Technology & web'],
-  ['government-public', 'Government & public'],
-  ['energy-utilities', 'Energy & utilities'],
-  ['transportation-logistics', 'Transportation & logistics'],
-  ['real-estate-property', 'Real estate & property'],
-  ['ai-machine-learning', 'AI & machine learning'],
+  ['financial-data', 'Financial Data'],
+  ['alternative-data', 'Alternative Data'],
+  ['consumer-retail', 'Consumer & Retail'],
+  ['healthcare-life-sciences', 'Healthcare & Life Sciences'],
+  ['geospatial-location', 'Geospatial & Location'],
+  ['environmental-climate', 'Environmental & Climate'],
+  ['technology-web', 'Technology & Web'],
+  ['government-public', 'Government & Public'],
+  ['energy-utilities', 'Energy & Utilities'],
+  ['transportation-logistics', 'Transportation & Logistics'],
+  ['real-estate-property', 'Real Estate & Property'],
+  ['ai-machine-learning', 'AI & Machine Learning'],
+  ['Healthcare & Life Sciences', 'Healthcare & Life Sciences'],
+  ['Life Sciences / Structural Biology', 'Healthcare & Life Sciences'],
+  ['science', 'Environmental & Climate'],
   ['future-category', 'Future category'],
   ['finance', 'Finance'],
 ])('labels category %s', (slug, label) => {
@@ -70,7 +94,7 @@ it.each([
 });
 
 it('formats listing category codes and unknown categories for customers', () => {
-  expect(formatMarketplaceCategoryName('ai-machine-learning')).toBe('AI & machine learning');
+  expect(formatMarketplaceCategoryName('ai-machine-learning')).toBe('AI & Machine Learning');
   expect(formatMarketplaceCategoryName('other')).toBe('Other');
   expect(formatMarketplaceCategoryName('climate-research')).toBe('Climate research');
 });

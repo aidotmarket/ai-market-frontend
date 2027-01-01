@@ -612,7 +612,7 @@ it('links Publish to the edit flow where licence selection is handled', async ()
     ...rows(1, 1)[0], status: 'unlisted', category: 'ai-machine-learning',
   }] });
   render(<ListingsPage />);
-  await screen.findByText('AI & machine learning');
+  await screen.findByText('AI & Machine Learning');
   expect(screen.getByRole('link', { name: 'Publish' }).getAttribute('href')).toBe('/dashboard/listings/id-1/edit');
   expect(api.publishListing).not.toHaveBeenCalled();
   expect(api.unpublishListing).not.toHaveBeenCalled();

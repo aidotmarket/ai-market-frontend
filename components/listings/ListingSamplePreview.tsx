@@ -1,7 +1,7 @@
 "use client";
 
 import {useEffect, useRef, useState, type ComponentType} from 'react';
-import {fetchPreviewConsistency, fetchPreviewKeys, fetchPreviewManifest, fetchSignedSummaryPayload} from '@/lib/api';
+import {fetchPreviewConsistency, fetchPreviewKeys, fetchPreviewManifest, readPreviewManifest, fetchSignedSummaryPayload} from '@/lib/api';
 import type {ApprovedColumn} from '@/lib/listing-preview/columns';
 import type {Manifest, TrustedCheckpoint, TrustedKeys, VerifiedSample} from '@/lib/listing-preview/types';
 
@@ -10,7 +10,8 @@ type Ready = {manifest: Manifest; keys: TrustedKeys};
 type State = {kind: 'absent'} | {kind: 'ready'; value: Ready} | {kind: 'loading'} | {kind: 'unavailable'} |
   {kind: 'verified'; sample: VerifiedSample; columns: ApprovedColumn[]; Table: ComponentType<TableProps>};
 
-export default function ListingSamplePreview({slug, listingId, onManifest, emptyNotice}: {
+export default function ListingSamplePreview({slug, listingId, onManifest, onPreviewMissing, emptyNotice}: {
+  onPreviewMissing?: (missing: boolean) => void;
   slug?: string; listingId: string; onManifest?: (manifest: Manifest | null) => void; emptyNotice?: string;
 }) {
   const [state, setState] = useState<State>({kind: 'absent'});
@@ -20,7 +21,15 @@ export default function ListingSamplePreview({slug, listingId, onManifest, empty
   useEffect(() => {
     let disposed = false, timer: ReturnType<typeof setTimeout> | undefined;
     requested.current = false;
-    function clear() {generation.current++; request.current?.abort(); request.current = null; clearTimeout(timer); setState({kind: 'absent'}); onManifest?.(null);}
+    function clear() {
+      generation.current++;
+      request.current?.abort();
+      request.current = null;
+      clearTimeout(timer);
+      setState({kind: 'absent'});
+      onManifest?.(null);
+      onPreviewMissing?.(false);
+    }
     async function start(view: boolean) {
       if (disposed || !slug || document.visibilityState === 'hidden') return;
       clear(); const token = generation.current, controller = new AbortController(); request.current = controller;
@@ -36,8 +45,12 @@ export default function ListingSamplePreview({slug, listingId, onManifest, empty
       // expiry timer on an untouched tab. Abort and generation guard late replies.
       timer = setTimeout(() => {controller.abort(); if (!disposed && token === generation.current) {generation.current++; setState(requested.current ? {kind: 'unavailable'} : {kind: 'absent'});}}, 5000);
       try {
-        const manifest = await fetchPreviewManifest(slug, controller.signal);
+        // Only the evaluation offer needs to distinguish an explicit absence from a failed lookup.
+        const read = onPreviewMissing ? readPreviewManifest : fetchPreviewManifest;
+        const result = await read(slug, controller.signal);
         if (!valid()) return;
+        const manifest = result === 'missing' ? null : result;
+        onPreviewMissing?.(result === 'missing');
         if (!manifest || manifest.listing_id !== listingId) {onManifest?.(null); setState(requested.current ? {kind: 'unavailable'} : {kind: 'absent'}); return;}
         onManifest?.(manifest);
         const keys = await fetchPreviewKeys(controller.signal);
@@ -90,7 +103,7 @@ export default function ListingSamplePreview({slug, listingId, onManifest, empty
     return () => {disposed = true; clear(); startRef.current = () => undefined;
       document.removeEventListener('visibilitychange', visibility); window.removeEventListener('pageshow', restore);
       window.removeEventListener('pagehide', hide); window.removeEventListener('focus', focus);};
-  }, [slug, listingId, onManifest]);
+  }, [slug, listingId, onManifest, onPreviewMissing]);
   const guidance = emptyNotice && <p className="text-sm text-gray-600">{emptyNotice}</p>;
   if (state.kind === 'absent') return guidance ?? null;
   return <section id={state.kind === 'ready' || state.kind === 'verified' ? 'listing-sample-preview' : undefined} data-listing-sample="" aria-label="Seller-selected sample" className="scroll-mt-24 min-w-0 max-w-full space-y-3 rounded-xl border border-gray-200 bg-white p-4">

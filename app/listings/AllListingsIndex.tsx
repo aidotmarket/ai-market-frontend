@@ -1,5 +1,5 @@
 import { fetchPublicListings, fetchPublicListingSitemapSlugs, type PublicListingSort } from '@/lib/api';
-import { FALLBACK_MARKETPLACE_CATEGORIES } from '@/lib/marketplaceCategories';
+import { canonicalMarketplaceCategory, FALLBACK_MARKETPLACE_CATEGORIES } from '@/lib/marketplaceCategories';
 import { catalogCurationV2Enabled, parseCatalogSort } from '@/lib/marketplaceListings';
 import type { MarketplaceSearchParams } from '@/lib/marketplaceSearchRedirect';
 import { record } from '@/lib/publicPresentation';
@@ -24,7 +24,8 @@ export default async function AllListingsIndex({ params }: { params: Marketplace
   const rawPage = Array.isArray(params.page) ? params.page[0] : params.page;
   const requestedPage = rawPage && /^[1-9]\d*$/.test(rawPage) ? Number(rawPage) : 1;
   const page = Number.isSafeInteger(requestedPage) ? requestedPage : 1;
-  const category = Array.isArray(params.category) ? params.category[0] : params.category;
+  const rawCategory = Array.isArray(params.category) ? params.category[0] : params.category;
+  const category = rawCategory && canonicalMarketplaceCategory(rawCategory);
   const rawSort = Array.isArray(params.sort) ? params.sort[0] : params.sort;
   const sort = catalogCurationV2Enabled() ? parseCatalogSort(rawSort) : undefined;
 

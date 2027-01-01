@@ -6,6 +6,7 @@ import { createInquiry } from '@/api/conversations';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
 import { ListingDetailsLink, PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, sellerQuestionLengthIssue, type ListingInformationLinks, type ListingQuestionResources } from '@/components/ListingSellerQuestion';
 import { isTicketStatusEvent, readAnonymousMessageStream } from '@/api/anonymousChat';
+import { useEvaluationQuestion } from '@/components/listings/BuyerListingDisplay';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -679,6 +680,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const entryText = initialInput && !entryWithdrawn ? initialInput.question : '';
   const question = snapshot?.draft.question ?? heldQuestion
     ?? (expired ? (visible ? draft ?? '' : '') : entryText);
+  function editQuestion(text: string) {
+    const current = controls.current;
+    if (current && current.admission === admission) current.accept({ type: 'edit-question', question: text });
+    else if (!expired && initialEditable) admissionInput?.edit(resource, text);
+  }
+  const readOnly = expired || heldQuestion !== undefined || (!snapshot && !initialEditable);
+  useEvaluationQuestion(questionField, editQuestion, !readOnly);
   const showWriterConflict = writerConflict && (snapshot !== null || Boolean(expired && question));
   const showStatus = !returnHold && !snapshot && heldQuestion === undefined && (!initialEditable || Boolean(initialInput));
   // Ended, or unavailable in this tab (not merely opening): the customer either copies their own text or reads on.
@@ -820,14 +828,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </div>}
       </div>}
       <textarea ref={questionField} aria-label={copy.questionLabel} autoComplete="off" rows={3} value={question}
-        readOnly={expired || heldQuestion !== undefined || (!snapshot && !initialEditable)}
-        onChange={(event) => {
-          const current = controls.current;
-          if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
-          else if (!expired && initialEditable) admissionInput?.edit(resource, event.target.value);
-        }}
+        readOnly={readOnly}
+        onChange={event => editQuestion(event.target.value)}
         placeholder={copy.questionPlaceholder}
-        className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
+        className="w-full scroll-mt-32 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
       {snapshot && (
         <button type="button" disabled={pending || !question.trim()} onClick={() => controls.current?.ask(locale)}

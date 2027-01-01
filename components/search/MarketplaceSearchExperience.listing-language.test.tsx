@@ -107,10 +107,10 @@ it.each(['/listings?category=consumer-retail', '/search?q=retail'])('uses public
 
   expect(await screen.findByRole('link', { name: /Held retail dataset Unavailable for purchase/ })).toBeTruthy();
   for (const title of ['Retail source with missing details', 'Retail source with malformed details', 'Held retail source']) {
-    expect(screen.getByRole('link', { name: `${title} See listing for availability Consumer & retail` })).toBeTruthy();
+    expect(screen.getByRole('link', { name: `${title} See listing for availability Consumer & Retail` })).toBeTruthy();
   }
   const verifiedLabel = path.startsWith('/search') ? 'See listing for availability' : 'Free';
-  expect(screen.getByRole('link', { name: `Verified retail source ${verifiedLabel} Indexed public sourceSource: Public agency Consumer & retail` })).toBeTruthy();
+  expect(screen.getByRole('link', { name: `Verified retail source ${verifiedLabel} Indexed public sourceSource: Public agency Consumer & Retail` })).toBeTruthy();
   expect(screen.queryByText('$0.00')).toBeNull();
   expect(fetchCatalogue).not.toHaveBeenCalled();
 });
@@ -310,7 +310,7 @@ it.each([
   expect(screen.getByRole('option', { name: sortLabel, selected: true })).toBeTruthy();
   expect(screen.getByRole('option', { name: 'JSON (19)', selected: true })).toBeTruthy();
   expect(screen.getByRole('option', { name: 'PARQUET (11)' })).toBeTruthy();
-  expect(screen.getByRole('option', { name: 'Healthcare & life sciences (7)' })).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'Healthcare & Life Sciences (7)' })).toBeTruthy();
   expect(screen.getByText('Marketplace range: $12.00 to $900.00')).toBeTruthy();
   expect(screen.queryByText('Counts reflect loaded results only')).toBeNull();
   const card = screen.getByRole('link', { name: /Reviewed retail archive \$180\.00/ });
@@ -390,6 +390,20 @@ it.each([
   expect(await screen.findByText('Reviewed retail archive')).toBeTruthy();
   expect((screen.getByLabelText('Sort') as HTMLSelectElement).value).toBe(sort);
   expect(mock.get.mock.lastCall?.[1].params.sort).toBe(sort);
+});
+
+it('submits one canonical category for merged public facets', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  const facets = {...catalogFacets, categories: {
+    'healthcare-life-sciences': 2, 'Healthcare & Life Sciences': 3, 'Life Sciences / Structural Biology': 4,
+  }};
+  mock.get.mockImplementation(url => catalogResponse(url, [reviewed], undefined, 1, facets));
+  await setup('/listings');
+  const category = screen.getByLabelText('Category');
+  const option = await within(category).findByRole('option', {name: 'Healthcare & Life Sciences (9)'}) as HTMLOptionElement;
+  expect(within(category).getAllByRole('option')).toHaveLength(2);
+  fireEvent.change(category, {target: {value: option.value}});
+  await waitFor(() => expect(mock.get.mock.lastCall?.[1].params.category).toBe('healthcare-life-sciences'));
 });
 
 it('shows contextual facets once loaded and omits the pending counts', async () => {

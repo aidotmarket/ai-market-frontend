@@ -73,27 +73,45 @@ export function parseRequestCategories(raw: string): string[] {
 
 // Public listing payloads carry slugs; the category-name endpoint is seller-only.
 export const listingCategoryNames: Readonly<Record<string, string>> = {
-  'financial-data': 'Financial data',
-  'alternative-data': 'Alternative data',
-  'consumer-retail': 'Consumer & retail',
-  'healthcare-life-sciences': 'Healthcare & life sciences',
-  'geospatial-location': 'Geospatial & location',
-  'environmental-climate': 'Environmental & climate',
-  'technology-web': 'Technology & web',
-  'government-public': 'Government & public',
-  'energy-utilities': 'Energy & utilities',
-  'transportation-logistics': 'Transportation & logistics',
-  'real-estate-property': 'Real estate & property',
-  'ai-machine-learning': 'AI & machine learning',
+  'financial-data': 'Financial Data',
+  'alternative-data': 'Alternative Data',
+  'consumer-retail': 'Consumer & Retail',
+  'healthcare-life-sciences': 'Healthcare & Life Sciences',
+  'geospatial-location': 'Geospatial & Location',
+  'environmental-climate': 'Environmental & Climate',
+  'technology-web': 'Technology & Web',
+  'government-public': 'Government & Public',
+  'energy-utilities': 'Energy & Utilities',
+  'transportation-logistics': 'Transportation & Logistics',
+  'real-estate-property': 'Real Estate & Property',
+  'ai-machine-learning': 'AI & Machine Learning',
 };
 
 function normalizeCategory(value: string) {
   return value.trim().toLowerCase().replace(/[\s_]+/g, '-');
 }
 
+const categorySlugs = new Map<string, string>([
+  [normalizeCategory('Life Sciences / Structural Biology'), 'healthcare-life-sciences'],
+  ['science', 'environmental-climate'],
+]);
+for (const [slug, label] of Object.entries(listingCategoryNames)) {
+  categorySlugs.set(slug, slug);
+  categorySlugs.set(normalizeCategory(label), slug);
+  categorySlugs.set(normalizeCategory(label.replace('&', 'and')), slug);
+}
+
+function categorySlug(value: string) {
+  return categorySlugs.get(normalizeCategory(value));
+}
+
+export function canonicalMarketplaceCategory(value: string) {
+  return categorySlug(value) ?? value;
+}
+
 export function formatMarketplaceCategoryName(value: string) {
-  const normalized = normalizeCategory(value);
-  if (Object.hasOwn(listingCategoryNames, normalized)) return listingCategoryNames[normalized];
+  const slug = categorySlug(value);
+  if (slug) return listingCategoryNames[slug];
   const fallbackMatch = FALLBACK_MARKETPLACE_CATEGORIES.find(
     (category) => normalizeCategory(category.value) === normalizeCategory(value),
   );
@@ -121,16 +139,18 @@ export function getMarketplaceCategories(
     return FALLBACK_MARKETPLACE_CATEGORIES.map((category) => ({ ...category, count: null }));
   }
 
-  return Object.entries(facetCategories)
-    .filter(([, count]) => Number.isFinite(count) && count > 0)
-    .map(([value, count]) => {
-      const name = formatMarketplaceCategoryName(value);
-      return {
-        name,
-        value,
-        description: categoryDescription(value, name),
-        count,
-      };
-    })
-    .sort((a, b) => b.count! - a.count! || a.name.localeCompare(b.name));
+  const categories = new Map<string, MarketplaceCategory>();
+  for (const [raw, count] of Object.entries(facetCategories)) {
+    if (!Number.isFinite(count) || count <= 0) continue;
+    const value = canonicalMarketplaceCategory(raw);
+    const name = formatMarketplaceCategoryName(value);
+    const previous = categories.get(value);
+    categories.set(value, {
+      name,
+      value,
+      description: categoryDescription(value, name),
+      count: count + (previous?.count ?? 0),
+    });
+  }
+  return [...categories.values()].sort((a, b) => b.count! - a.count! || a.name.localeCompare(b.name));
 }
