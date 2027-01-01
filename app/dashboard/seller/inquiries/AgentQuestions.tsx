@@ -201,7 +201,7 @@ function Questions({ signal, userId, memory }: { signal: AbortSignal; userId: st
       setSelection({ row, restored: reply });
     } else {
       memory.current.reply = undefined;
-      if (reply.userId === userId) setNotice('We couldn’t keep your unsent reply.');
+      if (reply.userId === userId) setNotice('Your reply text is no longer shown here. Open the question to see whether a reply was sent.');
     }
   }, [memory, userId, selected, inbox.loading, inbox.failure, inbox.value, signal]);
 
