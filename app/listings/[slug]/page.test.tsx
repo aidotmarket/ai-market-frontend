@@ -20,7 +20,7 @@ import { ListingUnavailable } from '@/lib/listing-http-status';
 import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
-import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
+import {LISTING_DATA_HEADER, LISTING_HASH_COUNT_HEADER} from '@/lib/listing-http-status';
 import { listingMetaDescription } from '@/lib/listingSeo';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 import { fullCard, unknownField } from '@/tests/provenanceFixture';
@@ -597,6 +597,7 @@ describe('provenance on a buyer listing', () => {
   const names = ['Overview', 'Schema & samples', 'Licence', 'Provenance & Rights'];
   const listing = makeListing({
     provenance_card: fullCard,
+    publisher: { display_name: 'Seller Co', kind: 'marketplace', schema_version: 'seller-presentation-v1' },
     sample_files: [{ index: 0, key_basename: 'sample.csv', size: 12, binding: 'manifest', state: 'available', url: '/sample/0' }],
   });
 
@@ -636,6 +637,16 @@ describe('provenance on a buyer listing', () => {
     expect(screen.getByText('Ask a Question')).toBeTruthy();
     expect(screen.getByText('Seller Co')).toBeTruthy();
     expect(screen.getByText('$0.00')).toBeTruthy();
+    const details = document.getElementById(LISTING_DETAILS_ID)!;
+    expect(details.closest('[hidden], [role=tabpanel]')).toBeNull();
+    expect(details.compareDocumentPosition(tab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(details).getByRole('heading', { name: listing.title })).toBeTruthy();
+    expect(details.textContent).toContain('By Seller Co');
+    expect(details.textContent).toContain('Published Jun 1, 2026');
+    expect(details.textContent).toContain('1 views');
+    expect(within(details).getByRole('button', { name: 'Share' })).toBeTruthy();
+    expect(within(details).getByRole('link', { name: 'View field names and types' })).toBeTruthy();
+    expect(within(details).getByRole('link', { name: 'Read public technical documentation' })).toBeTruthy();
     return tab;
   }
 
@@ -656,7 +667,8 @@ describe('provenance on a buyer listing', () => {
     expect(panels[3].textContent).not.toContain('CC-BY-4.0');
     expect(panels[3].textContent).toContain('standard');
     expect(panels[3].querySelector('a[href$="procurement-sheet?format=pdf"]')?.getAttribute('href')).toContain(`/${listing.id}/`);
-    expect(doc.querySelector('button[aria-expanded]')?.closest('[role=tabpanel]')).toBe(panels[0]);
+    expect(doc.getElementById(LISTING_DETAILS_ID)!.querySelector('button[aria-expanded]')).toBeTruthy();
+    expect(doc.getElementById(LISTING_DETAILS_ID)!.closest('[role=tabpanel]')).toBeNull();
     expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({ listingId: listing.id, license: 'CC-BY-4.0' }));
     expect(extractJsonLdScripts(html)).toEqual(extractJsonLdScripts(await renderPage(makeListing())));
   });
@@ -698,6 +710,40 @@ describe('provenance on a buyer listing', () => {
     fireEvent.click(screen.getByRole('tab', { name: name === names[0] ? names[3] : names[0] }));
     fireEvent(window, new HashChangeEvent('hashchange'));
     expectSelected(name);
+  });
+
+  it.each(['bound', 'pending_seller_terms', 'paused'] as const)('shows purchase notices above every tab for %s listings', async state => {
+    const {createHash} = await import('node:crypto');
+    const rendered_html = '<html><body>Approved listing</body></html>';
+    const paused = state === 'paused';
+    const pending = state === 'pending_seller_terms';
+    fetchPublicListing.mockResolvedValueOnce({
+      ...listing,
+      license: standardLicence,
+      license_status: pending ? 'pending_seller_terms' : 'bound',
+      ...(paused && {
+        purchasable: false, purchase_hold_reason: 'workspace_sales_paused',
+        approved_presentation: {
+          presentation_version: 'seller-listing-review-v2', rendered_html,
+          render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+        },
+      }),
+    });
+    render(await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) }));
+    const bar = screen.getByRole('tablist');
+    for (const tab of screen.getAllByRole('tab')) {
+      fireEvent.click(tab);
+      const notice = screen.getByText(pending ? /Not yet available to buy/ : /Licensor: verified seller/);
+      expect(notice.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(notice.closest('[hidden], [role=tabpanel]')).toBeNull();
+      expect(screen.queryByText(/Licensor: verified seller/) === null).toBe(pending);
+      expect(screen.queryByText(/Not yet available to buy/) !== null).toBe(pending);
+      const disclosure = screen.getByRole('region', { name: 'Licence terms' });
+      expect(disclosure.closest('[role=tabpanel]')).toBeNull();
+      expect(Boolean(disclosure.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(pending || paused);
+      if (paused) expect(screen.getByText(/seller has paused new sales/).compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Buy' }) !== null).toBe(!pending && !paused);
+    }
   });
 
   it('preserves approved display and paused purchase controls in the tabbed layout', async () => {
@@ -748,14 +794,46 @@ describe('provenance on a buyer listing', () => {
     vi.stubEnv('API_URL', 'https://backend.example');
     for (const provenance_card of [fullCard, unknownField]) {
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...listing, provenance_card })));
-      const response = await middleware(new NextRequest(`https://ai.market/listings/${listing.slug}`),
+      const response = await middleware(new NextRequest(`https://ai.market/listings/${listing.slug}`, {
+        headers: { [LISTING_HASH_COUNT_HEADER]: '5000' },
+      }),
         { waitUntil: vi.fn() } as unknown as NextFetchEvent);
+      expect(response.headers.get(`x-middleware-request-${LISTING_HASH_COUNT_HEADER}`)).toBeNull();
       const snapshot = response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
       expect(decodeURIComponent(snapshot)).not.toContain('private-value');
       vi.mocked(headers).mockResolvedValue(new Headers({ [LISTING_DATA_HEADER]: snapshot }));
       const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
       expect(renderToStaticMarkup(page).includes('role="tablist"')).toBe(provenance_card === fullCard);
     }
+  });
+
+  it('validates all 5,000 hashes before forwarding only the first 100 and the total', async () => {
+    vi.stubEnv('API_URL', 'https://backend.example');
+    const hashes = Array.from({ length: 5000 }, (_, index) => index.toString(16).padStart(64, '0'));
+    const provenance_card = {
+      ...fullCard, platform_checked_facts: { ...fullCard.platform_checked_facts, file_hashes: hashes },
+    };
+    const fetch = vi.fn(async () => Response.json({ ...listing, provenance_card }));
+    vi.stubGlobal('fetch', fetch);
+    const request = new NextRequest(`https://ai.market/listings/${listing.slug}`);
+    const event = { waitUntil: vi.fn() } as unknown as NextFetchEvent;
+    const response = await middleware(request, event);
+    const snapshot = response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
+    const total = response.headers.get(`x-middleware-request-${LISTING_HASH_COUNT_HEADER}`)!;
+    expect(snapshot.length).toBeLessThan(16_384);
+    expect(JSON.parse(decodeURIComponent(snapshot)).provenance_card.platform_checked_facts.file_hashes).toEqual(hashes.slice(0, 100));
+    expect(total).toBe('5000');
+    vi.mocked(headers).mockResolvedValue(new Headers({ [LISTING_DATA_HEADER]: snapshot, [LISTING_HASH_COUNT_HEADER]: total }));
+    const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
+    const html = renderToStaticMarkup(page);
+    expect(html).toContain('Showing the first 100 of 5,000 file hashes. Download JSON for the full list.');
+    expect(html).toContain(hashes[99]);
+    expect(html).not.toContain(hashes[100]);
+    expect(fetch).toHaveBeenCalledOnce();
+    hashes[4999] = 'invalid';
+    const invalid = await middleware(request, event);
+    expect(invalid.headers.get(`x-middleware-request-${LISTING_HASH_COUNT_HEADER}`)).toBeNull();
+    expect(decodeURIComponent(invalid.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!)).not.toContain('provenance_card');
   });
 });
 
@@ -1962,22 +2040,23 @@ describe('S1717 member_files and verification scope', () => {
   });
 });
 
+const standardLicence = {
+  code: 'standard' as const,
+  version: '1.1',
+  params: { ai_training: true },
+  summary: ['Standard summary'],
+  full_text_url: '/licenses/standard/1.1/ai-training',
+  download_url: '/licenses/standard/1.1/ai-training?download=1',
+  sha256: 'a'.repeat(64),
+  covenant_sha256: 'b'.repeat(64),
+  rider_sha256: null,
+};
+
 it.each([
   ['bound', true],
   ['pending_seller_terms', false],
 ] as const)('shows one Standard licence disclosure and sets licensor visibility for %s', async (license_status, showLicensor) => {
-  const license = {
-    code: 'standard' as const,
-    version: '1.1',
-    params: { ai_training: true },
-    summary: ['Standard summary'],
-    full_text_url: '/licenses/standard/1.1/ai-training',
-    download_url: '/licenses/standard/1.1/ai-training?download=1',
-    sha256: 'a'.repeat(64),
-    covenant_sha256: 'b'.repeat(64),
-    rider_sha256: null,
-  };
-  const html = await renderPage(makeListing({ license, license_status }));
+  const html = await renderPage(makeListing({ license: standardLicence, license_status }));
   expect(html.match(/aria-label="Licence terms"/g)).toHaveLength(1);
   expect(html.includes('Licensor: verified seller via ai.market')).toBe(showLicensor);
   expect(html.includes('The licensor&#x27;s legal identity is recorded in the signed licence held by ai.market.')).toBe(showLicensor);

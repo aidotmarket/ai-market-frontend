@@ -15,7 +15,8 @@ afterEach(() => {
 });
 
 function show(card = fullCard) {
-  return render(<ProvenanceRights card={card} listingId={listingId} />);
+  return render(<ProvenanceRights card={card} listingId={listingId} slug="retail-sales"
+    hashCount={card.platform_checked_facts.file_hashes.length} />);
 }
 
 function value(label: string) {
@@ -113,9 +114,17 @@ it('collapses long lists and copies only the requested hash', async () => {
   expect(await screen.findByText('Select the hash to copy it manually.')).toBeTruthy();
 });
 
-it.each([['PDF', 'pdf'], ['Markdown', 'md'], ['JSON', 'json']])('downloads %s without credentials', async (name, format) => {
+it.each([
+  ['PDF', 'pdf', 'attachment; filename="Sales report.pdf"', 'Sales report.pdf'],
+  ['Markdown', 'md', "attachment; filename=report.md; filename*=UTF-8''ventes%20%C3%A9t%C3%A9.md", 'ventes été.md'],
+  ['JSON', 'json', '', 'retail-sales-procurement-sheet.json'],
+  ['PDF', 'pdf', "attachment; filename*=UTF-8''%ZZ; filename=sheet.pdf", 'sheet.pdf'],
+  ['PDF', 'pdf', 'attachment; filename="../sheet.pdf"', 'retail-sales-procurement-sheet.pdf'],
+])('downloads %s without credentials using %s and %s', async (name, format, disposition, expected) => {
   vi.stubEnv('NEXT_PUBLIC_API_URL', 'https://api.ai.market/');
-  const fetch = vi.fn().mockResolvedValue(new Response('sheet'));
+  const fetch = vi.fn().mockResolvedValue(new Response('sheet', {
+    headers: disposition ? { 'Content-Disposition': disposition } : {},
+  }));
   vi.stubGlobal('fetch', fetch);
   const createObjectURL = vi.fn().mockReturnValue('blob:sheet');
   vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
@@ -127,12 +136,17 @@ it.each([['PDF', 'pdf'], ['Markdown', 'md'], ['JSON', 'json']])('downloads %s wi
   fireEvent.click(link);
   expect(fetch).toHaveBeenCalledWith(url, { credentials: 'omit', cache: 'no-store' });
   await waitFor(() => expect(click).toHaveBeenCalledOnce());
-  expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe(`procurement-sheet.${format}`);
+  expect((click.mock.instances[0] as HTMLAnchorElement).download).toBe(expected);
   expect(createObjectURL).toHaveBeenCalledOnce();
 });
 
+const code = 'PROCUREMENT_PDF_UNSUPPORTED_SCRIPT';
+const retry = 'The sheet could not be downloaded. Please try again.';
 it.each([
-  [422, { detail: { code: 'PROCUREMENT_PDF_UNSUPPORTED_SCRIPT' } }, "The PDF is not available for this listing's language yet. Use Markdown or JSON."],
+  [422, { detail: { code, message: 'Unsupported script', fallback_formats: ['md', 'json'] } }, "The PDF is not available for this listing's language yet. Use Markdown or JSON."],
+  [422, { detail: code }, retry],
+  [422, { code }, retry],
+  [422, { error: { code } }, retry],
   [404, {}, 'This sheet is no longer available.'],
   [429, {}, 'The sheet could not be downloaded. Please try again.'],
   [503, {}, 'The sheet could not be downloaded. Please try again.'],

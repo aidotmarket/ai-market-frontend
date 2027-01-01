@@ -1,6 +1,8 @@
 import publicSchema from '@/public/schemas/provenance-card-public.v1.json';
 
-// Only the v1 schemas' structural keywords are supported. Seller cross-field checks run separately.
+export const DISPLAY_HASH_LIMIT = 100;
+
+// Only the v1 schemas’ structural keywords are supported. Seller cross-field checks run separately.
 type Rule = {
   type?: string | string[];
   const?: string;

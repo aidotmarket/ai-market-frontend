@@ -92,7 +92,12 @@ type BuyerCard = Omit<ProvenanceCard, 'schema_version' | 'seller_declaration'> &
   seller_declaration: Pick<ProvenanceCard['seller_declaration'], 'attested_at' | 'rights_assurance_label' | 'seller_notes'>;
 };
 
-export default function ProvenanceRights({ card, listingId }: { card: BuyerCard; listingId: string }) {
+export default function ProvenanceRights({ card, listingId, slug, hashCount }: {
+  card: BuyerCard;
+  listingId: string;
+  slug: string;
+  hashCount: number;
+}) {
   const {
     source_and_creation: source, privacy_and_consent: privacy, model_weight_and_commercial_rights: rights,
     freshness_and_exposure: freshness, seller_declaration: seller, platform_checked_facts: checks,
@@ -106,7 +111,7 @@ export default function ProvenanceRights({ card, listingId }: { card: BuyerCard;
         </span>
         <p className="mt-2 text-sm leading-6 text-gray-800">The card is complete and passed screening. This does not provide legal clearance.</p>
       </div> : <p className="text-sm font-medium text-gray-700">{completeness[card.completeness_state]}</p>}
-      <ProcurementDownload listingId={listingId} />
+      <ProcurementDownload listingId={listingId} slug={slug} />
     </div>
 
     <Section title="Source and creation" description="The seller describes where the data came from and how it was created.">
@@ -156,7 +161,12 @@ export default function ProvenanceRights({ card, listingId }: { card: BuyerCard;
       </div>
       <div className="space-y-3 rounded-xl border border-indigo-200 bg-white p-4 sm:p-6">
         <Section title="What ai.market checked" description="ai.market records the results of its technical checks here.">
-          <Row label="File hashes (SHA-256)"><List name="file hashes" items={checks.file_hashes} hashes /></Row>
+          <Row label="File hashes (SHA-256)">
+            {hashCount > checks.file_hashes.length && <p className="mb-2 text-sm font-normal">
+              Showing the first {checks.file_hashes.length} of {hashCount.toLocaleString('en-US')} file hashes. Download JSON for the full list.
+            </p>}
+            <List name="file hashes" items={checks.file_hashes} hashes />
+          </Row>
           <Row label="Schema and row scan">{checks.schema_row_scan_status === 'verified' ? 'Verified' : 'Not run'}</Row>
           <Row label="Verified organisation domain">{checks.verified_org_domain || notStated}</Row>
           <Row label="Licence signature verified">{yesNo(checks.license_signature_verified)}</Row>

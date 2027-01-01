@@ -9,12 +9,28 @@ const unavailable = 'This sheet is no longer available.';
 const retry = 'The sheet could not be downloaded. Please try again.';
 const unsupported = "The PDF is not available for this listing's language yet. Use Markdown or JSON.";
 
-async function download(url: string, format: Format) {
+function downloadName(disposition: string | null, slug: string, format: Format) {
+  const extended = disposition?.match(/(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;\s]+)/i);
+  let name: string | undefined;
+  if (extended) {
+    try {
+      name = decodeURIComponent(extended[1]);
+    } catch {
+      // A malformed extended name can still have a plain filename fallback.
+    }
+  }
+  const plain = disposition?.match(/(?:^|;)\s*filename\s*=\s*(?:"([^"]+)"|([^;"]+))/i);
+  name = (name ?? plain?.[1] ?? plain?.[2])?.trim();
+  if (name && !/[\\/\x00-\x1f\x7f]/.test(name) && name !== '.' && name !== '..') return name;
+  return `${slug}-procurement-sheet.${format}`;
+}
+
+async function download(url: string, format: Format, slug: string) {
   const response = await fetch(url, { credentials: 'omit', cache: 'no-store' });
   if (response.status === 404) return unavailable;
   if (response.status === 422 && format === 'pdf') {
     const error = await response.json();
-    if ([error?.detail?.code, error?.detail, error?.code, error?.error?.code].includes('PROCUREMENT_PDF_UNSUPPORTED_SCRIPT')) {
+    if (error?.detail?.code === 'PROCUREMENT_PDF_UNSUPPORTED_SCRIPT') {
       return unsupported;
     }
   }
@@ -22,13 +38,13 @@ async function download(url: string, format: Format) {
   const blob = await response.blob();
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
-  link.download = `procurement-sheet.${format}`;
+  link.download = downloadName(response.headers.get('Content-Disposition'), slug, format);
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   return '';
 }
 
-export default function ProcurementDownload({ listingId }: { listingId: string }) {
+export default function ProcurementDownload({ listingId, slug }: { listingId: string; slug: string }) {
   const [message, setMessage] = useState('');
   const [pending, setPending] = useState<Format | null>(null);
   const api = (process.env.NEXT_PUBLIC_API_URL || 'https://api.ai.market').replace(/\/$/, '');
@@ -41,7 +57,7 @@ export default function ProcurementDownload({ listingId }: { listingId: string }
     setPending(format);
     setMessage('');
     try {
-      setMessage(await download(event.currentTarget.href, format));
+      setMessage(await download(event.currentTarget.href, format, slug));
     } catch {
       setMessage(retry);
     } finally {
