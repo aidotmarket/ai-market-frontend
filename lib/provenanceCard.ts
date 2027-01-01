@@ -1,5 +1,7 @@
 import publicSchema from '@/public/schemas/provenance-card-public.v1.json';
 
+export const DISPLAY_HASH_LIMIT = 100;
+
 // Only the public v1 schema's keywords are supported. The schema bytes are pinned in tests.
 type Rule = {
   type?: string | string[];
