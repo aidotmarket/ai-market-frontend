@@ -20,8 +20,8 @@ export default function AcceptanceAndDisputesPage() {
 
         <h2>Check the data after delivery</h2>
         <p>
-          Check that the data matches the listing. The seller must not deliver a dataset that differs
-          in any important way from the one described (Terms 9.2). ai.market never stores or hosts
+          Check that the data matches the listing. The seller must not deliver a dataset that is
+          materially different from the one described (Terms 9.2). ai.market never stores or hosts
           the data you buy.
         </p>
         <p>
@@ -36,7 +36,7 @@ export default function AcceptanceAndDisputesPage() {
           while the option is available. For Gateway files, check the problem window on the order page.
         </p>
         <p>
-          For disputes about data quality, delivery or the licence, the buyer and seller must first
+          For disputes about data quality, delivery or the licence, the buyer and seller should first
           try in good faith to resolve the issue directly with each other (Terms 12.1).
         </p>
         <p>
