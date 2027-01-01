@@ -17,6 +17,7 @@ const heading = 'text-base font-semibold text-gray-900';
 const help = 'text-sm leading-6 text-gray-600';
 
 interface Props {
+  showProgress: boolean;
   zh: boolean;
   answers: Answers;
   suggestions: Answers;
@@ -46,7 +47,7 @@ export function Progress({ answers, zh, state }: Pick<Props, 'answers' | 'zh' | 
   </p>;
 }
 
-export default function Form({ zh, answers, suggestions, errors, update, state }: Props) {
+export default function Form({ zh, answers, suggestions, errors, update, state, showProgress }: Props) {
   const id = useId();
   const t = useText(zh);
   function hint(field: Field) {
@@ -109,7 +110,7 @@ export default function Form({ zh, answers, suggestions, errors, update, state }
     return field(key, <textarea {...props(key)} rows={3} onChange={event => update(key, event.target.value)} />, description);
   }
   return <>
-    <Progress {...{ answers, zh, state }} />
+    {showProgress && <Progress {...{ answers, zh, state }} />}
     <section className="space-y-4">
       <div><h4 className={heading}>{t('safety')}</h4><p className={help}>{t('private')}</p></div>
       {safetyKeys.map(key => radio(key, ['yes', 'no'], explanations[key]))}

@@ -269,10 +269,14 @@ it.each([
   mocks.confirm.mockRejectedValueOnce(failure(status, code, ['privacy_and_consent.safety_declarations.biometrics']));
   fireEvent.click(screen.getByRole('checkbox'));
   click('confirm');
-  expect((await screen.findByRole('alert')).textContent).toBe(copy[code][0]);
+  expect((await screen.findByRole('alert')).textContent).toContain(copy[code][0]);
   expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Preserve me');
   expect(screen.queryByRole('checkbox')).toBeNull();
-  if (status === 422) expect(screen.getAllByText(/Still needed to confirm/).map(node => node.textContent).join(' ')).toContain(copy.biometrics[0]);
+  if (status === 422) {
+    expect(screen.getByRole('alert').textContent).toContain(copy.biometrics[0]);
+    expect(screen.queryByText(copy.complete[0])).toBeNull();
+    expect(screen.getAllByText(/Still needed to confirm/)).toHaveLength(1);
+  }
   if (code === 'PROVENANCE_PREVIEW_INVALID_OR_EXPIRED') {
     click('renew');
     await screen.findByText(copy.publicView[0]);

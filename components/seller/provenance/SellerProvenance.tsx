@@ -236,8 +236,10 @@ function Editor({ target, state, zh, onDirty, refresh }: {
     </div>
     <ReviewStatus state={state} zh={zh} />
     {notice && <p role="status" className="text-green-900">{t(notice)}</p>}
-    {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-red-900">{t(error)}</p>}
-    {missing.length > 0 && <p className="text-amber-900">{t('missing')}{missing.map(key => <span key={key}> · {t(key)}</span>)}</p>}
+    {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-red-900">
+      {t(error)}{missing.map(key => <span key={key}> · {t(key)}</span>)}
+    </p>}
+    {!error && missing.length > 0 && <p className="text-amber-900">{t('missing')}{missing.map(key => <span key={key}> · {t(key)}</span>)}</p>}
     {busy && <p role="status">{t('busy')}</p>}
     {!open ? <button type="button" className={secondary} onClick={edit}>
       {t(state.latest_confirmed_card || state.review_status !== 'none' || notice === 'confirmed' ? 'edit' : 'start')}
@@ -258,7 +260,7 @@ function Editor({ target, state, zh, onDirty, refresh }: {
           </div>
         </> : <>
           {renew && <button type="button" className={primary} onClick={() => submit('preview')}>{t('renew')}</button>}
-          <Form {...{ zh, state, answers, suggestions, errors, update }} />
+          <Form {...{ zh, state, answers, suggestions, errors, update }} showProgress={error !== 'missing'} />
           <div className="flex flex-wrap gap-3">
             <button type="button" className={secondary} onClick={() => submit('save')}>{t('save')}</button>
             <button type="button" className={primary} onClick={() => submit('preview')}>{t('preview')}</button>
