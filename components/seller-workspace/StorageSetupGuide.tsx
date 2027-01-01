@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import {storageProfiles, type StorageConnector} from '@/lib/workspaceStorage';
+import {storageZh} from '@/lib/workspaceStorageZh';
 
 export type StorageProvider = 'aws' | 'r2' | StorageConnector;
 const steps = ['Your account', 'Create storage', 'Add your files', 'Connect to ai.market'];
@@ -67,6 +68,7 @@ export function StorageSetupGuide({ provider, canConnectAWS, onConnectAWS, onClo
   const [step, setStep] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
   const guide = guides[provider];
+  const zh = provider === 'aws' || provider === 'r2' ? null : storageZh(provider).guide;
   useEffect(() => { heading.current?.focus(); }, [step]);
   return (
     <section className="mt-5 rounded-xl border border-indigo-200 bg-white p-5 sm:p-6" aria-label={`${guide.name} setup guide`}>
@@ -78,7 +80,9 @@ export function StorageSetupGuide({ provider, canConnectAWS, onConnectAWS, onClo
       <a href={guide.pricing} target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm text-indigo-700 underline">Review {guide.name} pricing (new tab)</a>
       <ol className="my-5 grid gap-2 sm:grid-cols-4" aria-label="Storage setup steps">{steps.map((label, index) => <li key={label}><button type="button" onClick={() => setStep(index)} aria-current={step === index ? 'step' : undefined} className={`w-full rounded-lg p-3 text-left text-sm ${step === index ? 'bg-indigo-50 font-semibold text-indigo-900' : 'bg-gray-50 text-gray-600'}`}>{index + 1}. {label}</button></li>)}</ol>
       <h4 ref={heading} tabIndex={-1} className="text-lg font-semibold text-gray-900">{steps[step]}</h4>
+      {zh && <p lang="zh-Hans" className="font-semibold text-gray-900">{zh.titles[step]}</p>}
       <p className="mt-3 max-w-3xl text-sm leading-6 text-gray-700">{[guide.account, guide.bucket, guide.upload, guide.ready][step]}</p>
+      {zh && <p lang="zh-Hans" className="mt-1 max-w-3xl text-sm leading-6 text-gray-700">{zh.steps[step]}</p>}
       {step === 3 && provider === 'aws' && <details className="mt-4 rounded-lg border border-gray-200 p-4">
         <summary className="cursor-pointer text-sm font-medium text-gray-900">Allow buyers to download from your private storage</summary>
         <p className="mt-3 text-sm leading-6 text-gray-700">In your S3 bucket, open Permissions, then Cross-origin resource sharing (CORS). For a bucket without existing CORS rules, paste the settings below and save. If you already have rules, add this rule to the existing list so your other applications keep working.</p>
@@ -92,10 +96,13 @@ export function StorageSetupGuide({ provider, canConnectAWS, onConnectAWS, onClo
         <pre className="mt-3 overflow-x-auto rounded-lg bg-gray-50 p-3 text-xs" aria-label="R2 browser download settings">{awsBrowserDownloads}</pre>
         <a href="https://developers.cloudflare.com/r2/buckets/cors/" target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm text-indigo-700 underline">Cloudflare instructions for browser access (new tab)</a>
       </details>}
-      {step === 3 && provider !== 'aws' && provider !== 'r2' && <div className="mt-4 space-y-3 text-sm text-gray-700">
+      {step === 3 && zh && <div className="mt-4 space-y-3 text-sm text-gray-700">
         <p>Buyers download directly over the public internet. Revoking access stops new download links.</p>
+        <p lang="zh-Hans">{zh.downloads}</p>
         <p>Unlike Cloudflare R2’s $0 egress, your account pays for outbound data and requests. Check your account’s rates before you connect.</p>
+        <p lang="zh-Hans">{zh.cost}</p>
         <p>Add this CORS rule in your bucket settings. Keep the bucket private.</p>
+        <p lang="zh-Hans">{zh.cors}</p>
         <pre className="overflow-x-auto rounded-lg bg-gray-50 p-3 text-xs" aria-label={guide.name + ' browser download settings'}>{browserDownloads}</pre>
       </div>}
       {step === 0 && <button type="button" onClick={() => setStep(3)} className="mt-3 text-sm font-medium text-indigo-700 underline">I already have storage and files</button>}

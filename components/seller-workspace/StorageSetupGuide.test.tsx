@@ -12,6 +12,7 @@ describe('storage setup guidance', () => {
     expect(connect).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText('Continue to AWS connection'));
     expect(connect).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[lang="zh-Hans"]')).toBeNull();
   });
   it('does not bypass unavailable connections after walking through setup', () => {
     const connect = vi.fn();
@@ -27,15 +28,22 @@ describe('storage setup guidance', () => {
     fireEvent.click(screen.getByText('I already have storage and files'));
     expect(screen.getByText(/Object Read only keys restricted to this dedicated bucket/)).toBeTruthy();
     expect(screen.queryByText('Continue to AWS connection')).toBeNull();
+    expect(document.querySelector('[lang="zh-Hans"]')).toBeNull();
   });
 });
 
 it.each(['alibaba_oss','tencent_cos'] as const)('shows a private bucket CORS rule and billing help for %s', provider => {
   render(<StorageSetupGuide provider={provider} canConnectAWS={false} onConnectAWS={vi.fn()} onClose={vi.fn()}/>);
   expect(screen.getByText(/export compliance/).textContent).toContain(provider==='alibaba_oss' ? 'UID' : 'APPID');
+  expect(screen.getByText(/能否导出数据/).lang).toBe('zh-Hans');
   expect(screen.getByText(/Open .*\(new tab\)/).getAttribute('href')).toBe(provider==='alibaba_oss'
     ? 'https://home.console.alibabacloud.com/' : 'https://console.tencentcloud.com/cos');
-  fireEvent.click(screen.getByText('I already have storage and files'));
+  for (const title of ['创建存储空间', '添加文件', '连接到 ai.market']) {
+    fireEvent.click(screen.getByText('Continue guide'));
+    expect(screen.getByText(title).lang).toBe('zh-Hans');
+  }
+  expect(screen.getByText(/外网下行流量/).lang).toBe('zh-Hans');
+  expect(screen.getByText(/跨域/).lang).toBe('zh-Hans');
   expect(screen.getByText(/public internet/)).toBeTruthy();
   expect(screen.getByText(/Cloudflare R2’s \$0 egress/)).toBeTruthy();
   expect(screen.getByLabelText(/browser download settings/).textContent).toBe(`<CORSRule>
