@@ -1,4 +1,4 @@
-import {LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
+import {LISTING_HASH_COUNT_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
@@ -43,6 +43,9 @@ import { isListingLicenseDetails } from '@/lib/listingLicense';
 import { fetchListingForRequest, forwardedListing } from './listingRequest';
 import { canonicalListingRedirect, listingMetaDescription, listingSeoTitle } from '@/lib/listingSeo';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
+import { DISPLAY_HASH_LIMIT, readProvenanceCard } from '@/lib/provenanceCard';
+import ListingTabs from './ListingTabs';
+import ProvenanceRights from './ProvenanceRights';
 
 export const dynamic = 'force-dynamic';
 
@@ -235,6 +238,145 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     (provenance.kind === 'public_source' ||
       (listing.publisher != null && 'schema_version' in listing.publisher && listing.publisher.schema_version === 'seller-presentation-v1'));
 
+  const card = readProvenanceCard(listing);
+  const hashes = card?.platform_checked_facts.file_hashes ?? [];
+  const forwardedCount = Number(requestHeaders.get(LISTING_HASH_COUNT_HEADER));
+  const hashCount = snapshot && hashes.length === DISPLAY_HASH_LIMIT && Number.isSafeInteger(forwardedCount)
+    ? Math.max(forwardedCount, hashes.length) : hashes.length;
+  const documentation = <ListingDocumentation documents={documents}/>;
+  // Always rendered: the stable target for links to the public listing details.
+  const details = (
+    <div id={LISTING_DETAILS_ID} tabIndex={-1} className="scroll-mt-24 focus:outline-none">
+      {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
+      <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
+        {showHeaderProvenance && provenance && (
+          <>
+            <span className="font-medium text-gray-700">
+              {provenance.kind === 'public_source' ? `Source: ${provenance.publisherName}` : `By ${provenance.publisherName}`}
+            </span>
+            {provenance.badgeLabel && <span>{provenance.badgeLabel}</span>}
+            <span>&middot;</span>
+          </>
+        )}
+        <span>Published {listing.published_at ? formatPublishedDate(listing.published_at) : 'N/A'}</span>
+        <span>&middot;</span>
+        <span>{listing.view_count} views</span>
+        <span>&middot;</span>
+        <span>{listing.inquiry_count} inquiries</span>
+        {/* Unlisted and paused listings are noindex; only discoverable listings offer sharing. */}
+        {!listing.noindex && <PublicListingShareButton url={`https://ai.market/listings/${encodeURIComponent(listing.slug)}`} title={listing.title} />}
+      </div>
+      {(schemaHref || documentationHref) && (
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium text-indigo-700">
+          {schemaHref && <a href={schemaHref} className="underline">View field names and types</a>}
+          {documentationHref && <a href={documentationHref} className="underline">
+            {technical ? 'Read public technical documentation' : 'Find the public data sheet'}
+          </a>}
+        </div>
+      )}
+    </div>
+
+  );
+  const overview = <>
+    {!card && details}
+    <BuyerAtAGlance licenseDisplay={currentDisplay} slug={listing.slug} listingId={listing.id} initialSummary={atAGlanceSummary}
+      listingSummaryText={buildListingSummary(listing) || 'Listing summary unavailable.'}
+      includeSample={false} hideSampleAvailability={pendingSellerTerms} />
+
+    {approved ? <>
+      {approved.approved_display_html != null && (
+        <div className="prose prose-sm max-w-none">
+          <BackendListingHtml description={listing.description} descriptionHtml={approved.approved_display_html} />
+        </div>
+      )}
+    </> : <>
+    {/* Description uses the validated backend render. */}
+    <div className="prose prose-sm max-w-none">
+      <BackendListingHtml description={listing.description} descriptionHtml={listing.description_html}/>
+    </div>
+
+    </>}
+    {!card && documentation}
+    {!approved && <>
+    <ScanFindingsBadge scanFindings={listing.scan_findings ?? null} />
+    {!hasActiveScanFindings && <p className="text-sm text-gray-600">The seller can request a verified scan of this data.</p>}
+    {listing.verification_scope != null && <p className="text-sm text-gray-600">{listing.verification_scope}</p>}
+    {!showVersionInventory && <FileBreakdown groups={listing.file_breakdown} />}
+
+    </>}
+    {(!approved || approved.approved_display_html != null) && <>
+    {/* Tags */}
+    <div className="flex flex-wrap gap-2">
+      <span className="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-sm font-medium text-gray-700">
+        {formatMarketplaceCategoryName(listing.category)}
+      </span>
+      {listing.secondary_categories?.map((cat) => (
+        <span
+          key={cat}
+          className="inline-flex items-center rounded-full bg-gray-50 px-3 py-1 text-sm text-gray-600"
+        >
+          {formatMarketplaceCategoryName(cat)}
+        </span>
+      ))}
+      <ListingTagPills tags={listing.tags} className="bg-[#E8EAF6] px-3 py-1 text-sm text-[#3F51B5]" />
+    </div>
+
+    </>}
+    {approved && <>
+      <ScanFindingsBadge scanFindings={listing.scan_findings ?? null} />
+      {!hasActiveScanFindings && <p className="text-sm text-gray-600">The seller can request a verified scan of this data.</p>}
+      {listing.verification_scope != null && <p className="text-sm text-gray-600">{listing.verification_scope}</p>}
+      {!showVersionInventory && <FileBreakdown groups={listing.file_breakdown} />}
+    </>}
+  </>;
+  const unavailableNotice = <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
+    {listing.purchase_hold_reason === 'workspace_sales_paused' ? 'The seller has paused new sales. Existing buyers can access their purchase from their orders.' : 'This listing is temporarily unavailable for new purchases. Please try again later.'}
+  </p>;
+  const pendingNotice = pendingSellerTerms && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+    <p className="font-medium">Not yet available to buy. The seller needs to accept the current terms.</p>
+  </div>;
+  const purchaseNotices = <>
+    {licenseDetails && !pendingSellerTerms && <PrePurchaseLicensor />}
+    {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} listingId={listing.id} />}
+  </>;
+  const licence = <>
+    {publicLicenseUrl && <Link href={publicLicenseUrl} className={`inline-flex rounded-full px-3 py-1 text-sm font-medium ${licenseDetails?.code === 'standard' ? 'bg-green-50 text-green-900' : 'bg-amber-50 text-amber-950'}`}>
+      {licenseDetails?.code === 'standard' ? 'ai.market standard terms' : "Seller's own licence"}
+    </Link>}
+    {!card && purchaseNotices}
+    {!card && pendingNotice}
+    {listing.license_provenance && <p className="text-sm text-gray-600">seller previously indicated: {listing.license_provenance}</p>}
+  </>;
+  const samples = <>
+    {!pendingSellerTerms && <CurrentSampleFiles />}
+
+    {/* Schema Info */}
+    {(rowCount != null || schemaColumns.length > 0) && (
+      <div id={schemaColumns.length ? 'listing-schema' : undefined} className="scroll-mt-24">
+        <h2 className="text-lg font-semibold mb-3">Schema Information</h2>
+        {rowCount != null && (
+          <p className="text-sm text-gray-500 mb-3">{rowCount.toLocaleString()} rows</p>
+        )}
+        {schemaSummary && schemaColumns.length > 0 && (
+          <SchemaTable columns={schemaColumns.map(name => ({name, type: schemaSummary.sample_types?.[name] ?? ' - '}))} />
+        )}
+      </div>
+    )}
+
+    {pendingSellerTerms
+      ? emptyNotice && <p className="text-sm text-gray-600">{emptyNotice}</p>
+      : <BuyerSamplePreview slug={listing.slug} listingId={listing.id} emptyNotice={emptyNotice} />}
+  </>;
+  const legacyLicence = legacyLicense && <div className="rounded-xl border border-gray-200 p-6 space-y-4">
+    <h3 className="font-semibold text-gray-900">License</h3>
+    <div className="space-y-3">
+      <div className="flex justify-between items-center gap-4">
+        <span className="text-sm text-gray-600">License</span>
+        <span className="text-sm font-medium text-gray-900 text-right">{legacyLicense}</span>
+      </div>
+    </div>
+  </div>;
+
   return (
     <CurrentDisplayFreshness observedAt={Date.now()}>
       {currentDisplay && <meta name="ai-market:licence-display-provenance" content={CORRECTION_NOTICE} data-correction-digest={currentDisplay.correction_digest} />}
@@ -259,116 +401,36 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
         <div className="min-w-0 lg:col-span-2 space-y-8">
-          {/* Always rendered: the stable target for links to the public listing details. */}
-          <div id={LISTING_DETAILS_ID} tabIndex={-1} className="scroll-mt-24 focus:outline-none">
-            {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
-            <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
-              {showHeaderProvenance && provenance && (
-                <>
-                  <span className="font-medium text-gray-700">
-                    {provenance.kind === 'public_source' ? `Source: ${provenance.publisherName}` : `By ${provenance.publisherName}`}
-                  </span>
-                  {provenance.badgeLabel && <span>{provenance.badgeLabel}</span>}
-                  <span>&middot;</span>
-                </>
-              )}
-              <span>Published {listing.published_at ? formatPublishedDate(listing.published_at) : 'N/A'}</span>
-              <span>&middot;</span>
-              <span>{listing.view_count} views</span>
-              <span>&middot;</span>
-              <span>{listing.inquiry_count} inquiries</span>
-              {/* Unlisted and paused listings are noindex; only discoverable listings offer sharing. */}
-              {!listing.noindex && <PublicListingShareButton url={`https://ai.market/listings/${encodeURIComponent(listing.slug)}`} title={listing.title} />}
-            </div>
-            {(schemaHref || documentationHref) && (
-              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium text-indigo-700">
-                {schemaHref && <a href={schemaHref} className="underline">View field names and types</a>}
-                {documentationHref && <a href={documentationHref} className="underline">
-                  {technical ? 'Read public technical documentation' : 'Find the public data sheet'}
-                </a>}
-              </div>
-            )}
-          </div>
-
-          <BuyerAtAGlance licenseDisplay={currentDisplay} slug={listing.slug} listingId={listing.id} initialSummary={atAGlanceSummary}
-            listingSummaryText={buildListingSummary(listing) || 'Listing summary unavailable.'}
-            includeSample={false} hideSampleAvailability={pendingSellerTerms} />
-
-          {approved ? <>
-            {approved.approved_display_html != null && (
-              <div className="prose prose-sm max-w-none">
-                <BackendListingHtml description={listing.description} descriptionHtml={approved.approved_display_html} />
-              </div>
-            )}
-          </> : <>
-          {/* Description uses the validated backend render. */}
-          <div className="prose prose-sm max-w-none">
-            <BackendListingHtml description={listing.description} descriptionHtml={listing.description_html}/>
-          </div>
-
-
-          </>}
-          <ListingDocumentation documents={documents}/>
-          {!approved && <>
-          <ScanFindingsBadge scanFindings={listing.scan_findings ?? null} />
-          {!hasActiveScanFindings && <p className="text-sm text-gray-600">The seller can request a verified scan of this data.</p>}
-          {listing.verification_scope != null && <p className="text-sm text-gray-600">{listing.verification_scope}</p>}
-          {!showVersionInventory && <FileBreakdown groups={listing.file_breakdown} />}
-
-          </>}
-          {(!approved || approved.approved_display_html != null) && <>
-          {/* Tags */}
-          <div className="flex flex-wrap gap-2">
-            <span className="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-sm font-medium text-gray-700">
-              {formatMarketplaceCategoryName(listing.category)}
-            </span>
-            {listing.secondary_categories?.map((cat) => (
-              <span
-                key={cat}
-                className="inline-flex items-center rounded-full bg-gray-50 px-3 py-1 text-sm text-gray-600"
-              >
-                {formatMarketplaceCategoryName(cat)}
-              </span>
-            ))}
-            <ListingTagPills tags={listing.tags} className="bg-[#E8EAF6] px-3 py-1 text-sm text-[#3F51B5]" />
-          </div>
-
-          </>}
-          {approved && <>
-            <ScanFindingsBadge scanFindings={listing.scan_findings ?? null} />
-            {!hasActiveScanFindings && <p className="text-sm text-gray-600">The seller can request a verified scan of this data.</p>}
-            {listing.verification_scope != null && <p className="text-sm text-gray-600">{listing.verification_scope}</p>}
-            {!showVersionInventory && <FileBreakdown groups={listing.file_breakdown} />}
-          </>}
-
-          {publicLicenseUrl && <Link href={publicLicenseUrl} className={`inline-flex rounded-full px-3 py-1 text-sm font-medium ${licenseDetails?.code === 'standard' ? 'bg-green-50 text-green-900' : 'bg-amber-50 text-amber-950'}`}>
-            {licenseDetails?.code === 'standard' ? 'ai.market standard terms' : "Seller's own licence"}
-          </Link>}
-          {licenseDetails && !pendingSellerTerms && <PrePurchaseLicensor />}
-          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} listingId={listing.id} />}
-          {pendingSellerTerms && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
-            <p className="font-medium">Not yet available to buy. The seller needs to accept the current terms.</p>
-          </div>}
-          {listing.license_provenance && <p className="text-sm text-gray-600">seller previously indicated: {listing.license_provenance}</p>}
-
-          {!pendingSellerTerms && <CurrentSampleFiles />}
-
-          {/* Schema Info */}
-          {(rowCount != null || schemaColumns.length > 0) && (
-            <div id={schemaColumns.length ? 'listing-schema' : undefined} className="scroll-mt-24">
-              <h2 className="text-lg font-semibold mb-3">Schema Information</h2>
-              {rowCount != null && (
-                <p className="text-sm text-gray-500 mb-3">{rowCount.toLocaleString()} rows</p>
-              )}
-              {schemaSummary && schemaColumns.length > 0 && (
-                <SchemaTable columns={schemaColumns.map(name => ({name, type: schemaSummary.sample_types?.[name] ?? ' - '}))} />
-              )}
-            </div>
-          )}
-
-          {pendingSellerTerms
-            ? emptyNotice && <p className="text-sm text-gray-600">{emptyNotice}</p>
-            : <BuyerSamplePreview slug={listing.slug} listingId={listing.id} emptyNotice={emptyNotice} />}
+          {card ? <>
+            {details}
+            {hidePurchasePanel && unavailableNotice}
+            {pendingNotice}
+            {purchaseNotices}
+            <ListingTabs
+              overview={overview}
+              samples={<>{samples}{documentation}</>}
+              licence={<>
+                <h2 className="text-lg font-semibold wrap-anywhere">
+                  {card.model_weight_and_commercial_rights.license_code} · Version {card.model_weight_and_commercial_rights.license_version}
+                </h2>
+                {licence}{legacyLicence}
+              </>}
+              provenance={<ProvenanceRights listingId={listing.id} slug={listing.slug} hashCount={hashCount} card={{
+                source_and_creation: card.source_and_creation,
+                privacy_and_consent: card.privacy_and_consent,
+                model_weight_and_commercial_rights: card.model_weight_and_commercial_rights,
+                freshness_and_exposure: card.freshness_and_exposure,
+                seller_declaration: {
+                  attested_at: card.seller_declaration.attested_at,
+                  rights_assurance_label: card.seller_declaration.rights_assurance_label,
+                  seller_notes: card.seller_declaration.seller_notes,
+                },
+                platform_checked_facts: { ...card.platform_checked_facts, file_hashes: hashes.slice(0, DISPLAY_HASH_LIMIT) },
+                completeness_state: card.completeness_state,
+                enterprise_procurement_ready: card.enterprise_procurement_ready,
+              }} />}
+            />
+          </> : <>{overview}{licence}{samples}</>}
         </div>
 
         {/* Sidebar */}
@@ -390,9 +452,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             />
             <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
             {/* Retained purchase controls can show ownership and recover an accepted checkout. */}
-            {pendingSellerTerms ? null : hidePurchasePanel ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
-              {listing.purchase_hold_reason === 'workspace_sales_paused' ? 'The seller has paused new sales. Existing buyers can access their purchase from their orders.' : 'This listing is temporarily unavailable for new purchases. Please try again later.'}
-            </p> : hasVersionRows ? (
+            {pendingSellerTerms ? null : hidePurchasePanel ? !card && unavailableNotice : hasVersionRows ? (
               <ListingPurchasePanel
                 listingId={listing.id}
                 slug={listing.slug}
@@ -426,15 +486,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           </div>
 
           {/* Legacy license */}
-          {legacyLicense && <div className="rounded-xl border border-gray-200 p-6 space-y-4">
-            <h3 className="font-semibold text-gray-900">License</h3>
-            <div className="space-y-3">
-              <div className="flex justify-between items-center gap-4">
-                <span className="text-sm text-gray-600">License</span>
-                <span className="text-sm font-medium text-gray-900 text-right">{legacyLicense}</span>
-              </div>
-            </div>
-          </div>}
+          {!card && legacyLicence}
 
           {/* Publisher card */}
           <PublisherCard publisher={listing.publisher} />

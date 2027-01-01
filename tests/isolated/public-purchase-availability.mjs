@@ -38,7 +38,7 @@ const resolveAvailability = capture(listingAvailability, /\): ListingAvailabilit
 const reasonFor = listing => evaluate(`(() => {
   const availability = (() => { ${resolveAvailability} })();
   return ${reasonExpression};
-})()`, { listing, verifiedReference: () => null });
+})()`, { listing, licenseDetails: undefined, verifiedReference: () => null });
 const hold = 'listing_publication_unavailable';
 const message = 'This listing is currently unavailable for new purchases.';
 const panelReason = capture(panel, /const disabledReason = ([\s\S]*?);/);
@@ -85,9 +85,11 @@ check('version panel compatible prop, active version and provenance precedence',
 const admission = capture(buy, /const startCheckout = async \(\) => \{([\s\S]*?)\/\/ Dedupe guard/);
 function admitted(overrides = {}) {
   const visit = { context: 'visit' };
-  return evaluate(`(() => { ${admission}\nreturn true; })()`, {
+  const replay = capture(buy, /const replay = (acceptedRequest.current\?\.identity[^;]+);/);
+  return evaluate(`(() => { const replay = ${replay}; ${admission}\nreturn true; })()`, {
     checkoutVisit: { current: visit }, visitContext: 'visit', recoveryOnly: false,
     disabledReason: message, domainEnabled: true, requestIdentity: 'buyer:listing:version',
+    acceptanceComplete: true, heldBlocked: false, reviewAction: null, replayBlocked: false,
     acceptedRequest: { current: null }, ...overrides,
   }) === true;
 }
@@ -113,7 +115,7 @@ check('accepted recovery render precedes existing order and fresh controls', () 
   assert.ok(recovery > 0 && recovery < purchased && purchased < fresh);
   const retry = buy.slice(recovery, purchased);
   assert.match(retry, /onClick=\{startCheckout\}/);
-  assert.match(retry, /disabled=\{loading \|\| !!checkoutRefusal\?\.blocked\}/);
+  assert.match(retry, /disabled=\{loading \|\| !!checkoutRefusal\?\.blocked \|\| !!replayBlocked\}/);
   assert.doesNotMatch(retry, /disabledReason/);
   assert.match(buy, /acceptedRequest.current\?\.identity === requestIdentity/);
   assert.match(buy, /saveCheckoutReplay\(requestIdentity/);
@@ -128,14 +130,16 @@ check('owner, existing buyer and signed-out unavailable presentation remain', ()
   assert.match(buy, /if \(!isAuthenticated\) \{\s*if \(disabledReason\) \{[\s\S]*?<DisabledBuyButton price=\{price\} reason=\{disabledReason\}/);
   assert.match(buy, /function DisabledBuyButton[\s\S]*?<button[\s\S]*?disabled[\s\S]*?\{reason\}/);
   assert.equal((buy.match(/disabled=\{[^\n]*!!disabledReason/g) || []).length, 2);
-  assert.match(buy, /\{disabledReason && <p[\s\S]*?\{disabledReason\}/);
+  assert.match(buy, /\{disabledReason &&\s*\(?\s*<p[\s\S]*?\{disabledReason\}/);
 });
 check('special markers, workspace and pending Terms retain earlier branches', () => {
   const decision = page.indexOf('const purchaseDisabledReason');
   assert.ok(page.indexOf("if (generatedSampleState(listing) !== 'ordinary')") < decision);
   assert.ok(page.indexOf('const availability = getListingAvailability(listing)') < decision);
   assert.ok(page.indexOf("if (availability.kind === 'public-source-reference')") < decision);
-  assert.match(page, /pendingSellerTerms \? null : hidePurchasePanel \?[\s\S]*?workspace_sales_paused[\s\S]*?: hasVersionRows \?/);
+  assert.match(page, /pendingSellerTerms \? null : hidePurchasePanel \? !card && unavailableNotice : hasVersionRows \?/);
+  assert.match(page, /hidePurchasePanel && unavailableNotice/);
+  assert.match(page, /workspace_sales_paused/);
   assert.match(page, /Not yet available to buy\. The seller needs to accept the current terms\./);
   assert.match(legacyTest, /retains the existing path for ordinary/);
   assert.match(legacyTest, /purchase_hold_reason: null, purchasable/);

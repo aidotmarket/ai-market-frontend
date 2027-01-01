@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
-import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
+import { LISTING_DATA_HEADER, LISTING_HASH_COUNT_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { listingLocales, requestPublicListing, requestedLocale } from './lib/public-listing-read';
+import { DISPLAY_HASH_LIMIT, readProvenanceCard } from './lib/provenanceCard';
 import { detectAiBot } from './lib/aiBot';
 import { agentPagesEnabled, isAgentPage } from './lib/agent-pages';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
@@ -154,6 +155,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   const listingRef = /^\/listings\/([^/]+)\/?$/.exec(path)?.[1];
   let listingStatus = 204;
   let listingData: string | undefined;
+  let hashCount: number | undefined;
   let listingId: unknown;
   let targetUrl: URL | undefined;
   let targetNoindex = false;
@@ -230,6 +232,19 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
             if (active != null && !(typeof active === 'string' && active === lang && listingLocales(payload).includes(active))) {
               return listingUnavailableResponse(503);
             }
+            if ('provenance_card' in payload) {
+              // Validate the entire public card, including hashes beyond the display limit.
+              const card = readProvenanceCard(payload);
+              if (!card) delete payload.provenance_card;
+              else if (card.platform_checked_facts.file_hashes.length > DISPLAY_HASH_LIMIT) {
+                const facts = card.platform_checked_facts;
+                hashCount = facts.file_hashes.length;
+                payload.provenance_card = {
+                  ...card,
+                  platform_checked_facts: { ...facts, file_hashes: facts.file_hashes.slice(0, DISPLAY_HASH_LIMIT) },
+                };
+              }
+            }
             listingData = encodeURIComponent(JSON.stringify(payload));
             listingId = 'id' in payload ? payload.id : undefined;
           }
@@ -282,6 +297,8 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     if (listingStatus === 404) return NextResponse.rewrite(new URL('/_listing-not-found', request.url));
     const headers = new Headers(request.headers);
     headers.delete(LISTING_DATA_HEADER);
+    headers.delete(LISTING_HASH_COUNT_HEADER);
+    if (hashCount !== undefined) headers.set(LISTING_HASH_COUNT_HEADER, String(hashCount));
     // next start applies this override in-process. A network hop to the renderer
     // would subject the full listing snapshot to HTTP header size limits.
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);

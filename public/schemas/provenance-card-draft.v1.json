@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai.market/schemas/provenance-card-draft.v1.json",
+  "title": "ai_market.provenance_card.draft.v1",
+  "description": "Write schema for POST /api/v1/seller/provenance/draft (status and source_channel are server-derived and forbidden on write). Unverified safety_declarations booleans may remain null on ai_draft.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "target",
+    "source_and_creation",
+    "privacy_and_consent",
+    "freshness_and_exposure",
+    "rights_attestation_status"
+  ],
+  "properties": {
+    "schema_version": { "const": "ai_market.provenance_card.v1" },
+    "draft_model": { "type": ["string", "null"], "maxLength": 64 },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["workspace_draft", "connector_preparation", "direct_staged", "listing_version", "legacy_listing"] },
+        "draft_id": { "type": ["string", "null"], "format": "uuid" },
+        "preparation_id": { "type": ["string", "null"], "format": "uuid" },
+        "listing_id": { "type": ["string", "null"], "format": "uuid" },
+        "listing_version_id": { "type": ["string", "null"], "format": "uuid" }
+      }
+    },
+    "source_and_creation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin_kind", "human_synthetic_split", "frontier_model_mixing", "frontier_model_families"],
+      "properties": {
+        "origin_kind": { "enum": ["first_party", "licensed_third_party", "public_source_curated", "synthetic_generated", "mixed", "unspecified"] },
+        "human_synthetic_split": { "enum": ["human_only", "synthetic_only", "hybrid", "unspecified"] },
+        "synthetic_share_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 },
+        "frontier_model_mixing": { "enum": ["none", "mixed", "synthetic_only", "unspecified"] },
+        "frontier_model_families": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^[a-z0-9._-]{1,32}$" }
+        }
+      }
+    },
+    "privacy_and_consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["privacy_consent_status"],
+      "properties": {
+        "privacy_consent_status": { "enum": ["no_personal_data", "anonymized_deidentified", "consent_backed", "unspecified"] },
+        "entity_jurisdiction": { "type": ["string", "null"], "pattern": "^[A-Z]{2}$" },
+        "export_attestation": { "type": ["string", "null"], "enum": ["confirmed_export_lawful", "domestic_only", null] },
+        "safety_declarations": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "public_road_driving_or_hd_maps": { "type": ["boolean", "null"] },
+            "biometrics": { "type": ["boolean", "null"] },
+            "genomics_or_clinical_health": { "type": ["boolean", "null"] },
+            "scraped_platform_data": { "type": ["boolean", "null"] },
+            "regulated_personal_data": { "type": ["boolean", "null"] }
+          }
+        }
+      }
+    },
+    "freshness_and_exposure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["contamination_attestation", "benchmark_exclusions", "public_web_exposure", "refresh_cadence"],
+      "properties": {
+        "collection_window_start": { "type": ["string", "null"], "format": "date" },
+        "collection_window_end": { "type": ["string", "null"], "format": "date" },
+        "contamination_attestation": { "enum": ["disclosed_clean", "holdout_available", "contains_public_benchmarks", "unspecified"] },
+        "benchmark_exclusions": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "maxLength": 64 }
+        },
+        "public_web_exposure": { "enum": ["never_public", "partially_public", "public_catalog", "unspecified"] },
+        "refresh_cadence": { "enum": ["one_time", "monthly", "quarterly", "annual", "continuous", "unspecified"] }
+      }
+    },
+    "rights_attestation_status": { "enum": ["self_attested", "documented"] },
+    "rights_evidence_ref": { "type": ["string", "null"], "maxLength": 256 },
+    "seller_notes": { "type": ["string", "null"], "maxLength": 500 }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "human_synthetic_split": { "const": "hybrid" } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_and_creation": {
+            "required": ["synthetic_share_pct"],
+            "properties": { "synthetic_share_pct": { "type": "integer", "minimum": 0, "maximum": 100 } }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "synthetic_share_pct": { "type": "null" } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "frontier_model_mixing": { "enum": ["mixed", "synthetic_only"] } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "frontier_model_families": { "minItems": 1 } }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "frontier_model_families": { "maxItems": 0 } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "human_synthetic_split": { "const": "human_only" } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_and_creation": {
+            "properties": { "frontier_model_mixing": { "not": { "enum": ["mixed", "synthetic_only"] } } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "rights_attestation_status": { "const": "documented" } }
+      },
+      "then": {
+        "required": ["rights_evidence_ref"],
+        "properties": {
+          "rights_evidence_ref": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": ".*\\S.*" }
+        }
+      }
+    }
+  ]
+}
