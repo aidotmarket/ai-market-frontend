@@ -6,7 +6,7 @@ import { sessionCsrf } from '@/lib/session-csrf';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { accessToken, refreshWith, rotationCases } from '@/tests/fixtures/agent-session';
 import type { User } from '@/types';
-import { getPreference, getThreads, getThread, replyToThread, setPreference, closeThread, blockAgent } from '@/api/seller-questions';
+import { getPreference, getThreads, getThread, replyToThread, reportThread, setPreference, closeThread, blockAgent } from '@/api/seller-questions';
 import AgentQuestions from './AgentQuestions';
 
 vi.mock('@/api/conversations', () => ({ getMyConversations: vi.fn().mockResolvedValue([]) }));
@@ -37,6 +37,7 @@ const receipt = {
 };
 const closed = { ...summary, mediation_state: 'closed' };
 const blocked = { principal_id: summary.principal_id };
+const report = { thread_id: summary.thread_id, reported: true, reference: 'T-2027-000123' };
 const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 const respond = (data: unknown, status = 200) => fetch.mockResolvedValueOnce(Response.json(data, { status }));
 const signal = new AbortController().signal;
@@ -59,12 +60,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function open(thread = history) {
+async function openHistory(thread: typeof history & { reported?: boolean } = history) {
   respond({ opt_in: false });
-  respond(inbox);
+  respond({ ...inbox, threads: [{ ...item, mediation_state: thread.mediation_state }] });
   respond(thread);
   render(<AgentQuestions />);
   fireEvent.click(await screen.findByRole('button', { name: /View question/ }));
+  await screen.findByText('Question history');
+}
+
+async function open(thread = history) {
+  await openHistory(thread);
   return await screen.findByRole('textbox') as HTMLTextAreaElement;
 }
 
@@ -88,7 +94,7 @@ it.each(['buyer', 'admin', 'model_provider'] as const)('rejects %s before render
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('uses the seven seller routes with native authorization, no caching and CSRF on every write', async () => {
+it('uses the eight seller routes with native authorization, no caching and CSRF on every write', async () => {
   respond({ opt_in: false });
   respond({ opt_in: true });
   respond(inbox);
@@ -96,21 +102,24 @@ it('uses the seven seller routes with native authorization, no caching and CSRF 
   respond(receipt);
   respond(closed);
   respond(blocked);
+  respond(report);
   expect(await getPreference(signal)).toBe(false);
   expect(await setPreference(true, signal)).toBe(true);
   const { threads: [row], next } = await getThreads('abc-_=+', signal);
   expect(next).toBeNull();
   expect(row.title).toBeNull();
-  expect((await getThread(row, signal)).messages[0].author).toBe('agent');
+  expect(await getThread(row, signal)).toMatchObject({ reported: false, messages: [{ author: 'agent' }] });
   expect((await replyToThread(row, 'Yes.', 'Key-1_', signal)).message).toBe(receipt.message_id);
   expect((await closeThread(row, signal)).state).toBe('closed');
   await blockAgent(row, signal);
+  expect(await reportThread(row, 'spam', signal)).toBe(report.reference);
   const path = '/threads/' + summary.thread_id;
   const routes = [
     ['GET', '/relay-preference'], ['PUT', '/relay-preference', { opt_in: true }],
     ['GET', '/threads?limit=20&cursor=abc-_%3D%2B'], ['GET', path],
     ['POST', path + '/reply', { body: 'Yes.', idempotency_key: 'Key-1_' }],
     ['POST', path + '/close'], ['POST', '/block-principal', blocked],
+    ['POST', path + '/report', { reason: 'spam' }],
   ];
   expect(fetch).toHaveBeenCalledTimes(routes.length);
   routes.forEach(([method, path, body], index) => {
@@ -145,6 +154,17 @@ it('rejects malformed or mismatched server data without exposing it', async () =
   await expect(getThread(row, signal)).rejects.toBe('error');
   respond({ ...history, messages: [{ ...message, provenance_class: 'trusted' }] });
   await expect(getThread(row, signal)).rejects.toBe('error');
+  for (const reported of [null, 'false', 1]) {
+    respond({ ...history, reported });
+    await expect(getThread(row, signal)).rejects.toBe('error');
+  }
+  for (const bad of [
+    { thread_id: summary.listing_id }, { reported: false }, { reference: 'T-2027-12345' },
+    { reference: 'T-2027-000123<script>' }, { reference: null },
+  ]) {
+    respond({ ...report, ...bad });
+    await expect(reportThread(row, 'other', signal)).rejects.toBe('unknown');
+  }
   respond({ ...receipt, thread_id: summary.listing_id });
   await expect(replyToThread(row, 'Yes.', 'abc', signal)).rejects.toBe('unknown');
   respond({ ...blocked, principal_id: summary.listing_id });
@@ -549,6 +569,114 @@ it.each([
   await screen.findByText('Blocked');
   expect(writes()).toHaveLength(1);
   expect(fetch).toHaveBeenCalledTimes(5);
+});
+
+const reported = 'Reported to ai.market. Reference ' + report.reference;
+function chooseReport(name = 'Spam') {
+  click('Report question');
+  fireEvent.click(screen.getByRole('radio', { name }));
+}
+
+it('requires a reason each time and returns focus on cancel', async () => {
+  await open();
+  click('Report question');
+  expect(document.activeElement).toBe(button('Cancel'));
+  expect(screen.getByRole('group', { name: 'Why are you reporting this question?' })).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain("The agent isn't told.");
+  expect(button('Send report').disabled).toBe(true);
+  fireEvent.click(screen.getByRole('radio', { name: 'Spam' }));
+  expect(button('Send report').disabled).toBe(false);
+  fireEvent.keyDown(button('Cancel'), { key: 'Escape' });
+  expect(document.activeElement).toBe(button('Report question'));
+  click('Report question');
+  expect(button('Send report').disabled).toBe(true);
+  click('Cancel');
+  expect(writes()).toHaveLength(0);
+});
+
+it.each([
+  ['pending', 'Spam', 'spam'], ['answered', 'Misleading', 'misleading'],
+  ['closed', 'Abusive', 'abusive'], ['blocked', 'Something else', 'other'],
+])('reports a %s question once and keeps the history open', async (mediation_state, name, reason) => {
+  await openHistory({ ...history, mediation_state });
+  await screen.findByRole('button', { name: 'Report question' });
+  const input = screen.queryByRole('textbox');
+  if (input) fireEvent.change(input, { target: { value: 'My unsent reply' } });
+  chooseReport(name);
+  respond(report);
+  const send = button('Send report');
+  act(() => {
+    send.click();
+    send.click();
+  });
+  expect(button('Report question').disabled).toBe(true);
+  expect((await screen.findByText(reported)).getAttribute('role')).toBe('status');
+  expect(document.activeElement).toBe(screen.getByText('Question history'));
+  expect(screen.queryByText('Report question')).toBeNull();
+  expect(screen.getByText('Hide question')).toBeTruthy();
+  if (mediation_state === 'pending') {
+    expect(screen.getByRole('textbox')).toBe(input);
+    expect(input).toHaveProperty('value', 'My unsent reply');
+  }
+  expect(writes()).toHaveLength(1);
+  expect(payload(0)).toEqual({ reason });
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it('shows a previous report from history without a report button', async () => {
+  await openHistory({ ...history, reported: true });
+  await screen.findByText('You reported this question.');
+  expect(screen.queryByText('Report question')).toBeNull();
+  expect(writes()).toHaveLength(0);
+});
+
+it.each([
+  [404, /no longer available/], [422, /couldn’t report this question/], [429, /Too many requests/],
+  [503, /temporarily unavailable/], [0, /couldn’t confirm/],
+] as const)('shows the report failure and permits a retry after status %i', async (status, copy) => {
+  await open();
+  chooseReport();
+  if (status) respond({}, status);
+  else fetch.mockRejectedValueOnce(new Error('Network failure'));
+  respond(history);
+  respond(inbox);
+  click('Send report');
+  expect((await screen.findByText(copy)).getAttribute('role')).toBe('alert');
+  await waitFor(() => expect(button('Report question').disabled).toBe(false));
+  expect(writes()).toHaveLength(1);
+  chooseReport();
+  respond(report);
+  click('Send report');
+  await screen.findByText(reported);
+  expect(writes()).toHaveLength(2);
+});
+
+it('retries the history read after a report 401 without resending', async () => {
+  await open();
+  chooseReport();
+  respond({}, 401);
+  click('Send report');
+  await screen.findByText('Sign in again');
+  respond({ ...history, reported: true });
+  click('Try again');
+  await screen.findByText('You reported this question.');
+  expect(writes()).toHaveLength(1);
+});
+
+it('discards the report receipt after a session change during sending', async () => {
+  await open();
+  chooseReport();
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  click('Send report');
+  respond({ opt_in: false });
+  respond(inbox);
+  await act(() => refreshWith(nextSession));
+  await screen.findByText(/couldn’t confirm/);
+  expect(writes()[0][1].signal?.aborted).toBe(true);
+  await act(async () => finish(Response.json(report)));
+  expect(screen.queryByText(reported)).toBeNull();
+  expect(writes()).toHaveLength(1);
 });
 
 it('marks a blocked agent across pages while keeping answered threads replied', async () => {
