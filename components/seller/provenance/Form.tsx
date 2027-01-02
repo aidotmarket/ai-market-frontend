@@ -58,9 +58,12 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
   const optionalError = (Object.keys(errors) as Field[]).some(field => !isPrivateAnswer(field));
   const label = (name: TextKey) => zh ? copy[name].join(' ') : copy[name][0];
 
+  function fieldError(field: Field) {
+    return errors[field] ?? (missingFields.includes(field) && !answers[field] ? 'missing' : undefined);
+  }
   function hint(field: Field) {
     const value = suggestions[field];
-    const error = errors[field];
+    const error = fieldError(field);
     const country = field === 'entity_jurisdiction';
     const identity = country && !answers[field] && legalCountry !== value && countryName(legalCountry);
     const showProposal = isPrivateAnswer(field) || field === 'rights_attestation_status';
@@ -85,6 +88,7 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
       <div className={field === 'export_attestation' ? 'mt-2 space-y-2' : 'mt-2 flex gap-3'}>
         {choices.map(value => <label key={value} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-gray-300 px-3 py-2 has-checked:border-indigo-700 has-checked:bg-indigo-50">
           <input type="radio" name={id + field} value={value} checked={answers[field] === value}
+            aria-invalid={!!fieldError(field)} aria-describedby={id + field + '-hint'}
             onChange={() => update(field, value)} className="size-4 shrink-0 accent-indigo-700" />
           <span>{t(value)}</span>
         </label>)}
@@ -94,14 +98,14 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
   function field(key: Field, controlNode: ReactNode, description?: TextKey) {
     return <div className="min-w-0 space-y-1">
       <label htmlFor={id + key} className="font-medium">{t(key)}</label>
-      {description && <p className={help}>{t(description)}</p>}
+      {description && description !== errors[key] && <p className={help}>{t(description)}</p>}
       {controlNode}
       {hint(key)}
     </div>;
   }
   function props(key: Field) {
     return { id: id + key, className: control, value: answers[key] ?? '',
-      'aria-invalid': !!errors[key], 'aria-describedby': id + key + '-hint' };
+      'aria-invalid': !!fieldError(key), 'aria-describedby': id + key + '-hint' };
   }
   function select(key: SelectField) {
     return field(key, <select {...props(key)} onChange={event => update(key, event.target.value)}>
@@ -141,9 +145,9 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
         <h5 className={heading}>{t('source')}</h5>
         {select('origin_kind')}
         {select('human_synthetic_split')}
-        {answers.human_synthetic_split === 'hybrid' && input('synthetic_share_pct', 'shareError')}
+        {(answers.human_synthetic_split === 'hybrid' || errors.synthetic_share_pct) && input('synthetic_share_pct', 'shareError')}
         {select('frontier_model_mixing')}
-        {needsFamilies(answers) && input('frontier_model_families', 'familiesHelp')}
+        {(needsFamilies(answers) || errors.frontier_model_families) && input('frontier_model_families', 'familiesHelp')}
       </div>
       <div className="space-y-3">
         <h5 className={heading}>{t('privacy')}</h5>
@@ -163,7 +167,7 @@ export default function Form({ zh, answers, suggestions, errors, update, state, 
       <div className="space-y-3">
         <h5 className={heading}>{t('declaration')}</h5>
         {select('rights_attestation_status')}
-        {(answers.rights_attestation_status === 'documented' || suggestions.rights_attestation_status === 'documented') &&
+        {(answers.rights_attestation_status === 'documented' || suggestions.rights_attestation_status === 'documented' || errors.rights_evidence_ref) &&
           input('rights_evidence_ref', 'referenceHelp')}
         {area('seller_notes', 'notesHelp')}
       </div>

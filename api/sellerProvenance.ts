@@ -205,12 +205,13 @@ export function provenanceError(error: unknown) {
   const response = axios.isAxiosError(error) ? error.response : undefined;
   const detail = response?.data?.detail ?? response?.data?.error ?? response?.data;
   const code = typeof detail === 'string' ? detail : detail?.code ?? response?.data?.code;
-  const issues = Array.isArray(detail) ? detail.map(issue => Array.isArray(issue?.loc) ? issue.loc.at(-1) : undefined) : [];
+  const issues = Array.isArray(detail) ? detail.map(issue => Array.isArray(issue?.loc)
+    ? issue.loc.filter((part: unknown) => typeof part === 'string').join('.') : undefined) : [];
   const missing = detail?.missing_required_fields ?? detail?.details?.missing_required_fields ??
     response?.data?.missing_required_fields ?? issues;
   return {
     status: response?.status,
-    code: response?.status === 422 ? 'missing' : code,
+    code: typeof code === 'string' ? code : undefined,
     missing: Array.isArray(missing) ? missing.filter((field): field is string => typeof field === 'string') : [],
   };
 }

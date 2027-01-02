@@ -18,7 +18,8 @@ const changed = 'ELIGIBILITY_CANDIDATE_CHANGED';
 const mismatch = 'PROVENANCE_DRAFT_HASH_MISMATCH';
 const reviewRequired = 'ELIGIBILITY_AMBER_REVIEW_REQUIRED';
 const blocked = 'ELIGIBILITY_RED_ZONE_BLOCKED';
-const messages = [expired, changed, mismatch, reviewRequired, blocked, 'CSRF_REQUIRED', 'ELIGIBILITY_STATE_UNAVAILABLE', 'missing'] as const;
+const messages = [expired, mismatch, reviewRequired, blocked, 'CSRF_REQUIRED', 'ELIGIBILITY_STATE_UNAVAILABLE'] as const;
+const changedTargets = [changed, 'PROVENANCE_USE_LISTING_VERSION', 'PROVENANCE_VERSION_NOT_ACTIVE', 'INVALID_DERIVED_ATTESTATION_ID'];
 const reasons = [
   'policy_deny', 'policy_review_rule', 'taxonomy_red', 'taxonomy_amber', 'region_not_proven',
   'high_value_self_attested_origin', 'export_domestic_only', 'ai_draft_unconfirmed',
@@ -106,7 +107,23 @@ function Loader({ target, active = true, zh, onDirty, ...props }: Props & { zh: 
 }
 
 function missingFields(names: string[] = []) {
-  return names.map(fieldName).filter((key): key is Field => !!key);
+  return [...new Set(names.map(fieldName).filter((key): key is Field => !!key))];
+}
+
+function validationMessage(code?: string): TextKey {
+  switch (code) {
+    case 'PROVENANCE_SCHEMA_INVALID': return 'checkSchema';
+    case 'INVALID_TARGET_KIND':
+    case 'INVALID_TARGET_ID':
+    case 'INVALID_TARGET_IDS': return 'checkTarget';
+    case 'INVALID_DERIVED_ATTESTATION_ID': return 'checkDraft';
+    case 'INVALID_PRICE': return 'checkPrice';
+    case 'INVALID_SOURCE_URL': return 'checkSource';
+    case 'PROVENANCE_CONFIRM_REQUIRES_PREVIEW':
+    case 'PROVENANCE_PREVIEW_FORBIDS_HASH': return 'checkPreview';
+    case 'INVALID_SYNTHETIC_SHARE': return 'checkShare';
+    default: return 'checkAnswers';
+  }
 }
 
 function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountry }: Props & {
@@ -298,17 +315,36 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
         refresh();
       }
     } catch (cause) {
-      const failure = provenanceError(cause);
-      setError(messages.find(key => key === failure.code) ?? (action === 'preview' ? 'previewUnavailable' : 'failure'));
-      if (failure.code === 'missing') setMissing(missingFields(failure.missing));
-      if (failure.code === reviewRequired || failure.code === blocked) refresh();
+      const { status, code, missing: names } = provenanceError(cause);
+      if (status === 429) {
+        setError('limit');
+      } else if (status === 422) {
+        const fields = missingFields(names);
+        const issues: ReturnType<typeof problems> = {};
+        for (const field of fields) issues[field] = 'checkField';
+        if (code === 'INVALID_COLLECTION_WINDOW') issues.collection_window_end = 'dateError';
+        if (code === 'INVALID_SYNTHETIC_SHARE' && answers.human_synthetic_split === 'hybrid') {
+          issues.synthetic_share_pct = 'shareError';
+        }
+        setErrors(issues);
+        setMissing(fields);
+        setError(Object.keys(issues).length ? 'invalid' : validationMessage(code));
+      } else if (status === 409 && code && changedTargets.includes(code)) {
+        setError(changed);
+        setAnswersDirty(true);
+      } else if (status === 409 && code === 'PROVENANCE_LOCKED_LICENSE_REQUIRED') {
+        setError(code);
+      } else {
+        setError(messages.find(key => key === code) ?? (action === 'preview' ? 'previewUnavailable' : 'failure'));
+        if (code === reviewRequired || code === blocked) refresh();
+      }
     } finally {
       pending.current = false;
       setBusy(false);
     }
   }
 
-  const renew = error === expired || error === mismatch || error === changed || error === 'CSRF_REQUIRED';
+  const renew = error === expired || error === mismatch || error === 'CSRF_REQUIRED';
   return <section aria-label={copy.title[0]} className="min-w-0 space-y-4 rounded-xl border border-gray-200 bg-white p-4 text-sm leading-6 text-gray-800 sm:p-6">
     <div ref={top} tabIndex={-1} className="space-y-2 outline-none">
       <h3 className="text-lg font-semibold text-gray-900">{t('title')}</h3>
@@ -359,7 +395,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
           {renew && <button type="button" className={primary} onClick={() => submit('preview')}>{t('renew')}</button>}
           <Form key={draftId} {...{ zh, state, answers, suggestions, errors, update, legalCountry }}
             acceptAll={() => applyChanges(acceptSuggestions(answers, suggestions))}
-            missingFields={draftMissing} showProgress={error !== 'missing'} />
+            missingFields={draftMissing} showProgress={error !== 'invalid'} />
           <div className="flex flex-wrap gap-3">
             <button type="button" className={secondary} onClick={() => submit('save')}>{t('save')}</button>
             <button type="button" className={primary} onClick={() => submit('preview')}>{t(error === 'previewUnavailable' ? 'retry' : 'preview')}</button>
