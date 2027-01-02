@@ -558,6 +558,7 @@ it.each([
   await open();
   click(label);
   expect(screen.getByText(warning)).toBeTruthy();
+  expect(document.activeElement).toBe(button('Cancel'));
   fireEvent.keyDown(button('Cancel'), { key: 'Escape' });
   expect(document.activeElement).toBe(button(label));
   expect(writes()).toHaveLength(0);
@@ -577,20 +578,31 @@ function chooseReport(name = 'Spam') {
   fireEvent.click(screen.getByRole('radio', { name }));
 }
 
-it('requires a reason each time and returns focus on cancel', async () => {
+it('explains what the report sends and what happens to the question', async () => {
   await open();
   click('Report question');
-  expect(document.activeElement).toBe(button('Cancel'));
+  expect(screen.getByRole('alert').textContent).toBe(
+    'We send the kind of question and your reason to ai.market support. The agent isn’t told. ' +
+    'Reporting doesn’t close the question or block the agent.',
+  );
+});
+
+it('focuses the first reason on each opening and returns focus on Escape or Cancel', async () => {
+  await open();
+  click('Report question');
+  const firstReason = screen.getByRole('radio', { name: 'Spam' });
+  expect(document.activeElement).toBe(firstReason);
   expect(screen.getByRole('group', { name: 'Why are you reporting this question?' })).toBeTruthy();
-  expect(screen.getByRole('alert').textContent).toContain("The agent isn't told.");
   expect(button('Send report').disabled).toBe(true);
-  fireEvent.click(screen.getByRole('radio', { name: 'Spam' }));
+  fireEvent.click(firstReason);
   expect(button('Send report').disabled).toBe(false);
-  fireEvent.keyDown(button('Cancel'), { key: 'Escape' });
+  fireEvent.keyDown(firstReason, { key: 'Escape' });
   expect(document.activeElement).toBe(button('Report question'));
   click('Report question');
+  expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'Spam' }));
   expect(button('Send report').disabled).toBe(true);
   click('Cancel');
+  expect(document.activeElement).toBe(button('Report question'));
   expect(writes()).toHaveLength(0);
 });
 

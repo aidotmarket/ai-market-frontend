@@ -149,9 +149,10 @@ function Confirm({ label, children, onConfirm, disabled, choice, confirmLabel }:
   const [reason, setReason] = useState<ReportReason>();
   const trigger = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const firstReason = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
-    if (open) cancel.current?.focus();
-  }, [open]);
+    if (open) (choice ? firstReason : cancel).current?.focus();
+  }, [open, choice]);
 
   function dismiss() {
     setOpen(false);
@@ -169,9 +170,9 @@ function Confirm({ label, children, onConfirm, disabled, choice, confirmLabel }:
         <p role="alert">{children}</p>
         {choice && <fieldset className="space-y-1">
           <legend className="font-semibold">{choice}</legend>
-          {Object.entries(reasons).map(([value, name]) => (
+          {Object.entries(reasons).map(([value, name], index) => (
             <label key={value} className="flex min-h-11 items-center gap-2">
-              <input type="radio" name="report-reason" value={value} className={focus}
+              <input ref={index === 0 ? firstReason : undefined} type="radio" name="report-reason" value={value} className={focus}
                 onChange={() => setReason(value as ReportReason)} />
               {name}
             </label>
@@ -524,8 +525,8 @@ function History({ row, restored, userId, memory, latest, blocked, signal, disab
               ? <p role="status">{reference ? 'Reported to ai.market. Reference ' + reference : 'You reported this question.'}</p>
               : <Confirm label="Report question" disabled={disabled} confirmLabel="Send report"
                 choice="Why are you reporting this question?" onConfirm={reason => void submit(() => act('report', reason))}>
-                We send the question and your reason to ai.market support. The agent isn't told.
-                Reporting doesn't close the question or block the agent.
+                We send the kind of question and your reason to ai.market support. The agent isn’t told.
+                Reporting doesn’t close the question or block the agent.
               </Confirm>}
           </div>
         </>}
