@@ -2,13 +2,14 @@ import type {costConsent} from '@/lib/workspaceStorage';
 import axios from 'axios';
 import {nativeRead,nativeWrite,sessionLifecycle,uuid} from './connector-seller-settings';
 import {api} from './client';
-import {requireSampleAmendment,type SavedListingDraft} from './sellerListingDraft';
+import {workspaceEditionsEnabled, type Edition} from '@/lib/workspaceEditions';
+import {requireEditionDraft,requireSampleAmendment,type SavedListingDraft} from './sellerListingDraft';
 import type {LicenceCarry} from './seller-batch-signing';
 import type {ApprovalReceipt} from './sellerListingReview';
 export interface PublicationReceipt {
   id:string;approval_id:string;listing_id:string;listing_version_id:string;title:string;slug:string;
   status:string;is_listed:boolean;published_at:string;review_hash:string;render_hash:string;
-  purpose?: 'sample_amendment';
+  purpose?: 'sample_amendment' | 'new_edition';
   licence_carry?: LicenceCarry;
 }
 export function stageDescriptionSuccessor(publication: PublicationReceipt, description: string, request_id: string) {
@@ -19,6 +20,14 @@ export function stageDescriptionSuccessor(publication: PublicationReceipt, descr
 
 export interface PublicationState {publication_available:boolean;publication:PublicationReceipt|null}
 function validateReceipt(value:PublicationReceipt,approval:ApprovalReceipt):PublicationReceipt {
+  if (approval.new_edition && (value?.purpose !== 'new_edition' || value.listing_id !== approval.listing_id ||
+      value.listing_version_id === approval.base_listing_version_id))
+    throw new Error('Edition publication could not be verified');
+  if (value?.purpose === 'new_edition' && (!uuid(value.id) || !uuid(value.approval_id) ||
+      !uuid(value.listing_id) || !uuid(value.listing_version_id) || typeof value.title !== 'string' || !value.title.trim() ||
+      typeof value.published_at !== 'string' || !/^[a-f0-9]{64}$/.test(value.review_hash) || !/^[a-f0-9]{64}$/.test(value.render_hash) ||
+      (!approval.new_edition && approval.draft_id)))
+    throw new Error('Edition publication could not be verified');
   if (!value || value.approval_id!==approval.id || value.review_hash!==approval.review_hash ||
       value.render_hash!==approval.render_hash || (approval.sample_amendment && (value.purpose !== 'sample_amendment' ||
         (approval.listing_id && value.listing_id !== approval.listing_id) || value.listing_version_id === approval.base_listing_version_id)) || typeof value.slug!=='string' || !value.slug ||
@@ -32,6 +41,20 @@ function validateReceipt(value:PublicationReceipt,approval:ApprovalReceipt):Publ
     throw new Error('Publication could not be verified');
   return value;
 }
+export async function stageNewEdition(publication: PublicationReceipt, edition: Edition, request_id: string, signal: AbortSignal) {
+  if (!workspaceEditionsEnabled() || publication.status !== 'published' || !publication.is_listed)
+    throw new Error('Edition unavailable');
+  const draft = requireEditionDraft(await nativeWrite<SavedListingDraft>(
+    `/seller-workspace/listing-publications/${encodeURIComponent(publication.listing_id)}/new-edition`, {
+      request_id, expected_base_version_id: publication.listing_version_id,
+      edition_name: edition.edition_name, whats_changed: edition.whats_changed,
+    }, signal));
+  if (draft.listing_id !== publication.listing_id || draft.base_listing_version_id !== publication.listing_version_id ||
+      draft.content.edition_name !== edition.edition_name || draft.content.whats_changed !== edition.whats_changed)
+    throw new Error('Edition draft could not be verified');
+  return draft;
+}
+
 export async function stageSampleAmendment(publication: PublicationReceipt, requestId: string, signal: AbortSignal) {
   const value = await nativeWrite<SavedListingDraft>(
     `/seller-workspace/listing-publications/${encodeURIComponent(publication.listing_id)}/sample-amendment`, {
@@ -55,7 +78,8 @@ export async function readCurrentWorkspacePublication(listingId: string, signal:
 
 export async function readPublication(approval:ApprovalReceipt,signal:AbortSignal):Promise<PublicationState> {
   const options = {params:{approval_id:approval.id},signal};
-  const state: PublicationState = approval.sample_amendment
+  if (approval.new_edition && !workspaceEditionsEnabled()) throw new Error('Edition unavailable');
+  const state: PublicationState = approval.sample_amendment || approval.new_edition
     ? await nativeRead('/seller-workspace/listing-publication', options)
     : (await api.get('/seller-workspace/listing-publication', options)).data;
   signal.throwIfAborted();
@@ -64,6 +88,8 @@ export async function readPublication(approval:ApprovalReceipt,signal:AbortSigna
   return {...state,publication:state.publication===null?null:validateReceipt(state.publication,approval)};
 }
 export async function publishListing(approval:ApprovalReceipt,request_id:string,signal:AbortSignal,preparation_id?:string,consent?:typeof costConsent):Promise<PublicationReceipt> {
+  if (approval.new_edition && (!workspaceEditionsEnabled() || !preparation_id))
+    throw new Error('Signed edition preparation required');
   const body={
     ...consent,request_id,approval_id:approval.id,...(preparation_id?{preparation_id}:{}),review_hash:approval.review_hash,render_hash:approval.render_hash,
     ...(approval.license_selection ? {license_selection:approval.license_selection} : {}),

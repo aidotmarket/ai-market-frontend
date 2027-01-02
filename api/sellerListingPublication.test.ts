@@ -1,5 +1,7 @@
-import {beforeEach,expect,it,vi} from 'vitest';
-import {hasOwnerListings,readPublication,publishListing,readPublicationPage,setPublicationVisibility} from './sellerListingPublication';
+import {afterEach,beforeEach,expect,it,vi} from 'vitest';
+import {requireEditionDraft,EMPTY_LISTING_DRAFT} from './sellerListingDraft';
+import {id as fixtureId} from '@/tests/fixtures/seller-authority';
+import {stageNewEdition,hasOwnerListings,readPublication,publishListing,readPublicationPage,setPublicationVisibility} from './sellerListingPublication';
 import type {ApprovalReceipt} from './sellerListingReview';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
@@ -74,4 +76,41 @@ it('sends the displayed cost acceptance with the publication binding',async()=>{
   expect(api.post).toHaveBeenCalledWith('/seller-workspace/listing-publication',{
     request_id:id,approval_id:id,review_hash:approval.review_hash,render_hash:approval.render_hash,
     bandwidth_cost_acknowledged:true,disclosure_version:'v1'},{signal});
+});
+
+const edition = {edition_name:'Spring 2',whats_changed:'New totals'};
+const editionDraft = {
+  draft_id:fixtureId(3),listing_id:id,base_listing_version_id:id,version:1,updated_at:receipt.published_at,
+  purpose:'new_edition' as const,content:{...EMPTY_LISTING_DRAFT,title:'Sales',...edition},
+};
+afterEach(()=>{vi.unstubAllEnvs();vi.restoreAllMocks();});
+
+it.each([
+  {draft_id:'unknown'}, {base_listing_version_id:null}, {version:0}, {updated_at:'yesterday'},
+  {purpose:'sample_amendment' as const}, {content:{...editionDraft.content,edition_name:'redacted'}},
+  {content:{...editionDraft.content,whats_changed:'  '}}, {content:{...editionDraft.content,whats_changed:'x'.repeat(2001)}},
+])('rejects invalid edition drafts %o',change=>{
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  expect(()=>requireEditionDraft({...editionDraft,...change})).toThrow();
+});
+
+it('rejects a different edition base, a replay with changed text and an unsigned publication',async()=>{
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  useAuthStore.setState({token:'native-session'});
+  const post=vi.spyOn(nativeClient,'post');
+  const signal=new AbortController().signal;
+  post.mockResolvedValueOnce({data:{...editionDraft,base_listing_version_id:fixtureId(7)}})
+    .mockResolvedValueOnce({data:{...editionDraft,content:{...editionDraft.content,whats_changed:'Different'}}});
+  await expect(stageNewEdition(receipt,edition,id,signal)).rejects.toThrow();
+  await expect(stageNewEdition(receipt,edition,id,signal)).rejects.toThrow();
+  const approved={...approval,new_edition:edition,listing_id:id,base_listing_version_id:id,draft_id:fixtureId(3)};
+  await expect(publishListing(approved,id,signal)).rejects.toThrow();
+  expect(post).toHaveBeenCalledTimes(2);
+  const updated={...receipt,purpose:'new_edition',listing_version_id:fixtureId(4)};
+  for(const change of [{purpose:undefined},{listing_id:fixtureId(8)},{listing_version_id:id}]) {
+    post.mockResolvedValueOnce({data:{...updated,...change}});
+    await expect(publishListing(approved,id,signal,fixtureId(9))).rejects.toThrow();
+  }
+  post.mockResolvedValueOnce({data:updated});
+  expect(await publishListing(approved,id,signal,fixtureId(9))).toEqual(updated);
 });

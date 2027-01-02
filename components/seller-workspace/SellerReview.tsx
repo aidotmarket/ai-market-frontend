@@ -1,4 +1,5 @@
 'use client';
+import {editionCopy} from '@/lib/i18n/workspace-editions';
 import {DescribeListingAction} from './GuidedListingFlow';
 import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
@@ -62,7 +63,7 @@ export default function SellerReview({active, enabled, showSample}: {active: boo
     {review && (flow || !review.approval) && !review.base_listing_version_id && !review.approval?.base_listing_version_id && !review.sample_amendment &&
       !flow?.publication?.publication && belowPublicListingFloor(review.fields?.price ?? '') &&
       <p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{priceCopy.publish} <DescribeListingAction/></p>}
-    {review && <><ReviewFields review={review}/>{review.source_page && <ReviewFiles key={`files:${review.review_hash}`} review={review} active={active} onReady={setFilesReady} />}{review.sample_decision==='member_files'&&<SampleReview review={review}/>}<section aria-label="Saved listing preview" className="space-y-4 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 sm:p-6"><p className="text-sm text-gray-600">This review uses your saved listing fields. Your brief, conversation and unaccepted suggestions are private.</p><ApprovedListingPreview key={review.render_hash} onLoad={() => setLoadedRender(review.render_hash)} title="Saved original seller review" html={review.rendered_html} /></section>{review.missing_fields.length > 0 && <p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{reviewRefusal(review,locale)}</p>}<p className="text-sm text-gray-600">Approval keeps a fixed record of this original review. The current public display is separate and may carry a platform licence correction.</p>{review.approval_available && review.missing_fields.length === 0 && <SellerApproval key={`approval:${review.review_hash}`} review={review} showSample={showSample} active={active} rendered={filesReady && loadedRender === review.render_hash} disabled={descriptionBlocked||selectionBlocked||(draftStatus.available&&JSON.stringify(review.sample_object_indices??[])!==JSON.stringify(draftStatus.sampleIndices))} />}</>}
+    {review && <><ReviewFields review={review}/>{review.source_page && <ReviewFiles key={`files:${review.review_hash}`} review={review} active={active} onReady={setFilesReady} />}{review.sample_decision==='member_files'&&<SampleReview review={review}/>}<section aria-label="Saved listing preview" className="space-y-4 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 sm:p-6"><p className="text-sm text-gray-600">This review uses your saved listing fields. Your brief, conversation and unaccepted suggestions are private.</p><ApprovedListingPreview key={review.render_hash} onLoad={() => setLoadedRender(review.render_hash)} title="Saved original seller review" html={review.rendered_html} /></section>{review.missing_fields.length > 0 && <p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{reviewRefusal(review,locale)}</p>}<p className="text-sm text-gray-600">Approval keeps a fixed record of this original review. The current public display is separate and may carry a platform licence correction.</p>{review.approval_available && review.missing_fields.length === 0 && <SellerApproval key={`approval:${review.review_hash}`} review={review} showSample={showSample} active={active} rendered={filesReady && loadedRender === review.render_hash} disabled={flow?.editionLocked||descriptionBlocked||selectionBlocked||(draftStatus.available&&JSON.stringify(review.sample_object_indices??[])!==JSON.stringify(draftStatus.sampleIndices))} />}</>}
     {flow && draftStatus.draft_id && <SellerProvenance active={active} listingTitle={review?.fields?.title} legalCountry={flow.legalCountry} onDirty={flow.setProvenanceDirty}
       target={{ kind: 'workspace_draft', draft_id: draftStatus.draft_id }} />}
     {flow?.publication?.publication && <a className="block text-sm text-indigo-700 underline" href={`/listings/${encodeURIComponent(flow.publication.publication.slug)}`}>View separately attributed current public display</a>}
@@ -85,12 +86,20 @@ function PlainDescription({description}:{description:string}) {
 function ReviewFields({review}:{review:ListingReview}) {
   const fields=review.fields;
   const language = parseListingLanguage(fields?.listing_language);
-  const languageLabel = listingLanguageCopy[useAllAILocale()].label;
+  const locale = useAllAILocale();
+  const copy = editionCopy(locale);
+  const languageLabel = listingLanguageCopy[locale].label;
   const price=fields?.price && /^\d+(\.\d{1,2})?$/.test(fields.price) && Number.isFinite(Number(fields.price))
     ? new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(fields.price)) : null;
   return <section aria-label="What you're confirming" className="space-y-4 rounded-xl border border-gray-200 bg-white p-5">
     <h3 className="font-semibold text-gray-900">What you're confirming</h3>
     <h4 className="break-words text-lg font-semibold text-gray-900">{fields?.title || 'No title set'}</h4>
+    {review.new_edition && <dl className="space-y-2 break-words">
+      <dt className="font-medium">{copy.name}</dt>
+      <dd>{review.new_edition.edition_name}</dd>
+      <dt className="font-medium">{copy.note}</dt>
+      <dd className="whitespace-pre-wrap">{review.new_edition.whats_changed}</dd>
+    </dl>}
     {fields?.description ? <PlainDescription description={fields.description}/> : <p>No description set</p>}
     {review.sample_amendment && <p>AI preview for these sample files is {review.sample_amendment.ai_preview.enabled ? 'enabled' : 'disabled'}.</p>}
     {language && <dl><dt>{languageLabel}</dt><dd lang={language}>{listingLanguageNames[language]}</dd></dl>}

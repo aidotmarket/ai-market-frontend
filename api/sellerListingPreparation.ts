@@ -21,6 +21,8 @@ function verified(value:PreparedListing, approval:ApprovalReceipt):PreparedListi
       (approval.license_selection && !sameLicenseSelection(value.license_selection,approval.license_selection)))) || value.binding.draft_id!==approval.draft_id || value.binding.draft_version!==approval.draft_version ||
       value.binding.approval_id!==approval.id || value.binding.render_hash!==approval.render_hash ||
       value.binding.base_version_id!==(approval.base_listing_version_id??null) ||
+      (approval.new_edition && (value.binding.listing_id !== approval.listing_id ||
+        value.binding.licence_carry || (value.status === 'prepared' && !value.signing_required))) ||
       (approval.sample_amendment && approval.listing_id && value.binding.listing_id !== approval.listing_id) ||
       (['signed','published'].includes(value.status) ? !/^[a-f0-9]{64}$/.test(value.signed_coverage_hash??'') : value.signed_coverage_hash!=null))
     throw new Error('INVALID_PREPARATION');

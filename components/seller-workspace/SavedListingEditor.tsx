@@ -1,5 +1,6 @@
 'use client';
 
+import {workspaceEditionsEnabled} from '@/lib/workspaceEditions';
 import { getListing } from '@/api/listings';
 import { sessionLifecycle, nativeAuthError } from '@/api/connector-seller-settings';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
@@ -26,6 +27,7 @@ export default function SavedListingEditor({ active, assistant }: { active: bool
   const publication = publicationReview?.item;
   const publicationDraft = publicationReview?.successorId && draft?.draft_id === publicationReview.successorId
     ? draft : null;
+  const edition = workspaceEditionsEnabled() && draft?.purpose === 'new_edition' ? draft : null;
   const descriptionOnly = !!(publicationDraft || draft?.base_listing_version_id);
   const stageAttempt = useRef<{ publication: string; description: string; requestId: string } | null>(null);
   const [stageError, setStageError] = useState<unknown>();
@@ -74,8 +76,8 @@ export default function SavedListingEditor({ active, assistant }: { active: bool
   const sharedPolish = { reload, lock, sharedBusy: flow?.polishBusy, onBusy: flow?.setPolishBusy };
   const draftEditor = <SellerListingEditor key={editorIdentity.current.generation} active={active && !publication}
     assistant={assistant} initialContent={draft?.content} savedVersion={draft?.version??0}
-    descriptionOnly={descriptionOnly}
-    listingPolish={enabled ? { ...sharedPolish, draft } : undefined} reportListingDirty={!publicationReview?.successorId} onSave={save} />;
+    descriptionOnly={descriptionOnly} editionDraftId={edition?.draft_id ?? undefined}
+    listingPolish={enabled && !edition ? { ...sharedPolish, draft } : undefined} reportListingDirty={!publicationReview?.successorId} onSave={save} />;
   return <>{replacementNotice&&<p role="alert">{DRAFT_SUPERSEDED_MESSAGE}</p>}
     {(enabled || publication) ? <div hidden={!!publication} inert={!!publication}>{draftEditor}</div> : draftEditor}
     {publication && <>

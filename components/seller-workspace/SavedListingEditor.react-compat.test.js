@@ -30,6 +30,7 @@ it("opens Describe and price from a saved licence with Next's production App Rou
     define: {
       "process.env.NODE_ENV": JSON.stringify("production"),
       "process.env.NEXT_PUBLIC_API_URL": JSON.stringify(origin),
+      "process.env.NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED": JSON.stringify("false"),
       "process.env.NEXT_PUBLIC_LISTING_REVIEW_ENABLED": JSON.stringify("false"),
       "process.env.NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED": JSON.stringify("false"),
     },

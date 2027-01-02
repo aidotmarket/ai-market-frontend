@@ -2,6 +2,7 @@
 
 import { formatBytes } from '@/lib/formatBytes';
 
+import { useListingEditions } from '@/hooks/useListingEditions';
 import { useMemo, useState } from 'react';
 import BuyButton from '@/components/BuyButton';
 import { formatPublishedDate } from '@/lib/format';
@@ -41,7 +42,17 @@ export default function ListingPurchasePanel({
   initialVersionId,
   disabledReason: listingDisabledReason,
 }: ListingPurchasePanelProps) {
-  const visibleVersions = useMemo(() => sortVersions(versions), [versions]);
+  const { rows, label, copy } = useListingEditions(listingId);
+  const visibleVersions = useMemo(() => sortVersions(versions), [versions]).map(version => {
+    const edition = rows?.get(version.version_id);
+    if (!edition) return version;
+    return {
+      ...version,
+      version_label: label(edition.version_label, edition.published_at ?? version.published_at) ?? '',
+      releaseNotes: edition.release_notes,
+      noteLabel: copy.note,
+    };
+  });
   const defaultVersion = useMemo(
     () => selectDefaultVersion(visibleVersions, initialVersionId),
     [initialVersionId, visibleVersions],
@@ -96,6 +107,8 @@ export default function ListingPurchasePanel({
   );
 }
 
+type DisplayVersion = ListingVersion & { releaseNotes?: string | null; noteLabel?: string };
+
 export function VersionSelector({
   versions,
   selectedVersionId,
@@ -103,7 +116,7 @@ export function VersionSelector({
   fileBreakdown,
   dataFormat,
 }: {
-  versions: ListingVersion[];
+  versions: DisplayVersion[];
   selectedVersionId: string;
   onSelectVersion: (versionId: string) => void;
   fileBreakdown?: FileBreakdownGroup[] | null;
@@ -157,6 +170,10 @@ export function VersionSelector({
                 Published {formatPublishedDate(version.published_at)}
               </p>
               <p className="mt-1 text-gray-700">{files.summary}</p>
+              {version.releaseNotes && <dl className="mt-2 text-gray-700">
+                <dt className="font-medium">{version.noteLabel}</dt>
+                <dd className="whitespace-pre-wrap break-words">{version.releaseNotes}</dd>
+              </dl>}
               {selected && (
                 <div className="mt-2 space-y-1">
                   <FileBreakdown groups={groups} totalFileCount={files.archive ? undefined : version.object_count} heading="h3" />
@@ -235,7 +252,7 @@ export function selectDefaultVersion(versions: ListingVersion[], initialVersionI
   return versions.find((version) => version.status === 'active') ?? versions[0] ?? null;
 }
 
-export function sortVersions(versions: ListingVersion[]) {
+export function sortVersions<T extends ListingVersion>(versions: T[]) {
   return versions
     .filter((version) => version.status !== 'quarantined')
     .sort((a, b) => {

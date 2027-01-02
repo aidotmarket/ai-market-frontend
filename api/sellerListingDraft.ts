@@ -1,12 +1,13 @@
 import { api } from './client';
-import {nativeRead,nativeWrite} from './connector-seller-settings';
+import {isEdition, workspaceEditionsEnabled, type Edition} from '@/lib/workspaceEditions';
+import {nativeRead,nativeWrite,uuid} from './connector-seller-settings';
 
 import type { ListingLanguage } from '@/lib/i18n/listing-language';
 import type {LicenseSelection} from './listingLicenses';
 
 export const EMPTY_LISTING_DRAFT:ListingDraftContent={brief:'',title:'',description:'',category:'',tags:'',price:'',license:''};
 
-export interface ListingDraftContent {
+export interface ListingDraftContent extends Partial<Edition> {
   brief: string;
   title: string;
   description: string;
@@ -22,7 +23,9 @@ export interface ListingDraftContent {
 }
 export interface SavedListingDraft {
   draft_id?: string | null;
-  purpose?: 'sample_amendment' | null;
+  purpose?: 'sample_amendment' | 'new_edition' | null;
+  status?: 'draft' | 'prepared' | 'published' | 'superseded';
+  history?: { ever_approved: boolean; ever_published: boolean };
   listing_id?: string | null;
   /** Owner-only authority reference; null for ordinary drafts. Optional during backend rollout. */
   authority_version_id?: string | null;
@@ -33,11 +36,60 @@ export interface SavedListingDraft {
   updated_at: string;
 }
 const path = '/seller-workspace/listing-draft';
+
+export type EditionDraft = SavedListingDraft & {
+  purpose: 'new_edition';
+  draft_id: string;
+  listing_id: string;
+  base_listing_version_id: string;
+  content: ListingDraftContent & Edition;
+};
+
+export function requireEditionDraft(draft: SavedListingDraft): EditionDraft {
+  const content = draft?.content;
+  if (!workspaceEditionsEnabled() || draft?.purpose !== 'new_edition' ||
+      !uuid(draft.draft_id) || !uuid(draft.listing_id) || !uuid(draft.base_listing_version_id) ||
+      draft.authority_version_id != null || !Number.isSafeInteger(draft.version) || draft.version < 1 ||
+      typeof draft.updated_at !== 'string' || !Number.isFinite(Date.parse(draft.updated_at)) ||
+      !isEdition(content) || !['brief','title','description','category','tags','price','license'].every(
+        key => typeof content[key as keyof ListingDraftContent] === 'string') || !content.title.trim() ||
+      (draft.status !== undefined && !['draft','prepared','published','superseded'].includes(draft.status)) ||
+      (draft.history !== undefined && (typeof draft.history?.ever_approved !== 'boolean' ||
+        typeof draft.history?.ever_published !== 'boolean')))
+    throw new Error('Edition draft could not be verified');
+  return draft as EditionDraft;
+}
+
+function verifyDraft(draft: SavedListingDraft | null) {
+  if (draft?.purpose === 'new_edition') return requireEditionDraft(draft);
+  if (draft?.content?.edition_name !== undefined || draft?.content?.whats_changed !== undefined)
+    throw new Error('Unexpected edition fields');
+  return draft;
+}
 export async function readListingDraft(signal?: AbortSignal): Promise<SavedListingDraft | null> {
-  return (await api.get<{ draft: SavedListingDraft | null }>(path, { signal })).data.draft;
+  return verifyDraft((await api.get<{ draft: SavedListingDraft | null }>(path, { signal })).data.draft);
 }
 export async function saveListingDraft(content: ListingDraftContent, version: number, requestId: string, draft_id?: string | null): Promise<SavedListingDraft> {
-  if(draft_id)return (await nativeWrite<{draft:SavedListingDraft}>(path,{content,expected_version:version,request_id:requestId,draft_id},undefined,'put')).draft;
+  if (draft_id) {
+    // Edition writes are patches. The server keeps the immutable base fields.
+    const patch = content.edition_name === undefined ? content : {
+      edition_name: content.edition_name, whats_changed: content.whats_changed,
+      description: content.description, listing_language: content.listing_language,
+      sample_decision: content.sample_decision, sample_object_indices: content.sample_object_indices,
+    };
+    const {draft} = await nativeWrite<{draft:SavedListingDraft}>(path,
+      {content:patch,expected_version:version,request_id:requestId,draft_id},undefined,'put');
+    if (content.edition_name !== undefined || draft?.purpose === 'new_edition') {
+      const saved = requireEditionDraft(draft);
+      if (saved.draft_id !== draft_id || saved.version < version ||
+          saved.content.edition_name !== content.edition_name || saved.content.whats_changed !== content.whats_changed ||
+          saved.content.description !== content.description ||
+          saved.content.sample_decision !== content.sample_decision ||
+          JSON.stringify(saved.content.sample_object_indices) !== JSON.stringify(content.sample_object_indices))
+        throw new Error('Edition save could not be verified');
+    }
+    return draft;
+  }
   return (await api.put<{ draft: SavedListingDraft }>(path, {
     content, expected_version: version, request_id: requestId,
   })).data.draft;

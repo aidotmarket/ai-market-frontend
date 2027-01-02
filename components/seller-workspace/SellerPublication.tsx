@@ -18,6 +18,7 @@ import {sampleAmendmentError, sampleAmendmentErrorCode, sampleAmendmentLicenceRe
 import axios from 'axios';
 import {readPublication,publishListing,type PublicationReceipt,type PublicationState} from '@/api/sellerListingPublication';
 import {belowPublicListingFloor,publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
+import {editionCopy,editionError} from '@/lib/i18n/workspace-editions';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {publicationRefusal} from '@/components/seller/provenance/SellerProvenance';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
@@ -45,6 +46,8 @@ export default function SellerPublication({connection,approval,firstPublicationP
   const amendment = !!approval.sample_amendment;
   const locale=useAllAILocale();
   const priceCopy=publicListingPriceCopy[locale];
+  const edition = approval.new_edition;
+  const copy = editionCopy(locale);
   const priceReadOnly=amendment || !!approval.base_listing_version_id;
   const priceBlocked=!priceReadOnly && belowPublicListingFloor(firstPublicationPrice ?? '');
   const resolvePreparation = !!approval.draft_id && (!amendment || !!approval.license_selection);
@@ -69,6 +72,7 @@ export default function SellerPublication({connection,approval,firstPublicationP
   const [shareListingId,setShareListingId]=useState<string|null>(null);
   const identity=useRef<string|null>(null);
   const action=useRef<AbortController|null>(null);
+  const alert = useRef<HTMLParagraphElement>(null);
   const state=flow?flow.publication:localState;
   const selection = approval.license_selection;
   const evaluationOnly = hasEvaluationOnlySelection(selection);
@@ -82,6 +86,9 @@ export default function SellerPublication({connection,approval,firstPublicationP
   },[flowPublication]);
   const displayedLicenceRefusal=state?.publication ? undefined : licenceRefusal;
   const error=priceError||localError||displayedLicenceRefusal||(flow?.publicationError??'');
+  useEffect(() => {
+    if (edition && active && error) alert.current?.focus();
+  }, [edition,active,error]);
   const canCorrectPrice=!priceReadOnly && (priceError===priceCopy.belowMinimum || priceError===priceCopy.refusal ||
     priceError===priceCopy.amountFormat || priceError===priceCopy.storageMinimum);
   const signedPreparation = preparation?.status === 'signed' && preparation.binding.approval_id === approval.id &&
@@ -92,7 +99,7 @@ export default function SellerPublication({connection,approval,firstPublicationP
     if (flow || !active) return;
     const request=new AbortController();setError('');setPriceError(undefined);setState(null);
     readPublication(approval,request.signal).then(value=>{if (!request.signal.aborted) {setState(value);setPublicationUnresolved(false);}}).catch(()=>{
-      if (!request.signal.aborted) setError('Publication status could not be checked. Refresh the status before publishing.');
+      if (!request.signal.aborted) setError(edition ? copy.failure : 'Publication status could not be checked. Refresh the status before publishing.');
     });
     return ()=>request.abort();
   },[active,approval,retry]);
@@ -109,8 +116,8 @@ export default function SellerPublication({connection,approval,firstPublicationP
     const request=new AbortController();action.current=request;
     if (!identity.current) {
       identity.current = crypto.randomUUID();
-      if (amendment) {
-        const key = `workspace-sample-publish:${sessionIdentity}:${approval.id}`;
+      if (amendment || edition) {
+        const key = `workspace-${edition ? 'edition' : 'sample'}-publish:${sessionIdentity}:${approval.id}`;
         try {
           identity.current = sessionStorage.getItem(key) ?? identity.current;
           sessionStorage.setItem(key, identity.current);
@@ -142,7 +149,12 @@ export default function SellerPublication({connection,approval,firstPublicationP
       const identityFailure=legalIdentityFailure(failure);
       const priceRefusal=publicPriceRefusal(failure,priceCopy,priceReadOnly ? 'readOnly' : 'editable');
       const provenance = publicationRefusal(failure, locale === 'zh-Hans');
-      if (provenance) {
+      if (edition && !provenance && identityFailure === 'other' && !priceRefusal && !licenseSelectionInvalid(failure)) {
+        const conflict = axios.isAxiosError(failure) && failure.response?.status === 409;
+        setStale(conflict);
+        if (conflict) setPublicationUnresolved(false);
+        setError(editionError(failure,copy));
+      } else if (provenance) {
         setPublicationUnresolved(false);setError(provenance);
       } else if (licenseSelectionInvalid(failure)) {
         setPublicationUnresolved(false);setError(LICENSE_SELECTION_INVALID);
@@ -162,7 +174,7 @@ export default function SellerPublication({connection,approval,firstPublicationP
   const publication=state?.publication;
   const licenseReady=!approval.license_selection||isCompleteLicenseSelection(approval.license_selection)&&Number.isSafeInteger(approval.license_selection.identity_version);
   return <section aria-label="Publish approved listing" className="space-y-4 rounded-xl border border-indigo-200 bg-white p-5">
-    <h3 className="text-lg font-semibold text-gray-900">{amendment ? 'Publish your sample change' : 'Publish your listing'}</h3>
+    <h3 className="text-lg font-semibold text-gray-900">{edition ? copy.publish : amendment ? 'Publish your sample change' : 'Publish your listing'}</h3>
     {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked||!stock.ready}/>}
     {!state && !error && <p role="status" className="text-sm text-gray-600">Checking publication status…</p>}
     {publication ? <><p role="status" className="text-sm text-green-900">{publication.status==='published' && publication.is_listed?'Your listing is published and available in the marketplace.':'This review has been published, but the listing is hidden from search. Open Your listings to manage its availability.'}</p>
@@ -170,7 +182,10 @@ export default function SellerPublication({connection,approval,firstPublicationP
       <a href={`/listings/${encodeURIComponent(publication.slug)}`} className="inline-block text-sm font-medium text-indigo-700 underline">View separately attributed current public display: {publication.title}</a>
       {approval.license_selection?.kind==='custom'&&<a href={`/listings/${encodeURIComponent(publication.slug)}`} className="text-sm text-indigo-700 underline">Open verified custom licence on listing</a>}
       {publication.listing_id && <SellerAtAGlance listingId={publication.listing_id} slug={publication.slug} active={active} workspace showSample={showSample ?? amendment} showSampleCount />}</> : state && <>
-      <p className="text-sm leading-6 text-gray-700">{amendment ? 'Publishing applies the approved free sample to this listing.' : 'Your approved listing is private. Publishing makes the approved description, tags, price and licence public. The files stay in your storage.'}</p>
+      {edition ? <div className="space-y-2 text-sm leading-6 text-gray-700">
+        <p>{copy.buyers}</p>
+        <p>{copy.checks}</p>
+      </div> : <p className="text-sm leading-6 text-gray-700">{amendment ? 'Publishing applies the approved free sample to this listing.' : 'Your approved listing is private. Publishing makes the approved description, tags, price and licence public. The files stay in your storage.'}</p>}
       {approval.license_selection&&<p className="text-sm text-gray-700">{approval.license_selection.kind==='standard'?'Standard (recommended)':'My own licence'} · {aiUseModeDisplaySummary(approval.license_selection)} · covenant and authority {approval.license_selection.seller_acceptance.authority_confirmed?'confirmed':'not confirmed'}</p>}
       {evaluationOnly && <p className="text-sm leading-6 text-gray-700">{EVALUATION_ONLY_SELLER_SUMMARY}</p>}
       {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
@@ -181,7 +196,7 @@ export default function SellerPublication({connection,approval,firstPublicationP
         <p className="text-sm break-all whitespace-pre-wrap">{storage?.bucket} / {storage?.scope === 'whole_bucket' ? 'Whole bucket' : storage?.prefix + '/'}</p>
         <StorageDisclosure provider={provider} checked={accepted} onChange={setAccepted}/>
       </>}
-      {state.publication_available ? <><button type="button" onClick={publish} disabled={consentMissing || busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>
+      {state.publication_available ? <><button type="button" onClick={publish} disabled={consentMissing || busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{edition ? (busy ? copy.publishing : copy.publish) : busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>
         {/* A sample change or a new version changes a listing published before; a first publication keeps its own Terms step. */}
         {priceReadOnly&&<AcceptedTermsCoverChange/>}</>:
         <p className="text-sm text-gray-600">Publishing is not enabled in this workspace yet. Your approval is saved. Open Your listings to manage your listings. <Link href="/dashboard/listings" className="underline">Your listings</Link></p>}
@@ -189,11 +204,11 @@ export default function SellerPublication({connection,approval,firstPublicationP
         {approval.license_selection ? 'Prepare and sign the licence for this approved change before publishing.'
           : 'Publishing this change requires a signed licence for this approval. If you already signed, refresh preparation status. If licence signing is unavailable for this listing, the change must stay private.'}
       </p>}
-      {state.publication_available&&!busy&&!licenceRefusal&&(!rendered||stale||!licenseReady)&&<p role="status" className="text-sm text-amber-900">{stale?'Refresh the saved review and approve it again before publishing.':!licenseReady?(approval.license_selection&&!isCompleteLicenseSelection(approval.license_selection)?'Complete and save the licence choice in Choose a licence before publishing.':'Your legal identity and licence choice are not yet saved together. Return to Choose a licence before publishing.'):'Wait for the saved review to finish loading before publishing.'}</p>}
+      {state.publication_available&&!busy&&!licenceRefusal&&(!rendered||stale && !edition||!licenseReady)&&<p role="status" className="text-sm text-amber-900">{stale?'Refresh the saved review and approve it again before publishing.':!licenseReady?(approval.license_selection&&!isCompleteLicenseSelection(approval.license_selection)?'Complete and save the licence choice in Choose a licence before publishing.':'Your legal identity and licence choice are not yet saved together. Return to Choose a licence before publishing.'):'Wait for the saved review to finish loading before publishing.'}</p>}
     </>}
     {termsRefusal && !state?.publication && <SellerTermsRefusalNotice refusal={termsRefusal.kind} returnPath={termsRefusal.returnPath} onRetry={()=>void publish()} retryDisabled={consentMissing||busy||!active} className="text-sm text-red-800" />}
     {!!authError&&<NativeSellerAuth error={authError} />}
-    {error && !authError && <p role="alert" className="text-sm text-red-800">{error}{priceError && priceReadOnly && <SellerListingPriceSupport/>}{canCorrectPrice && <> <DescribeListingAction/></>}{error===displayedLicenceRefusal&&<> <Link href="/support" className="underline">Contact support</Link> for help with this listing.</>}{error.startsWith('Your legal details need')&&<> <a className="underline" href={LEGAL_IDENTITY_SUPPORT_PATH}>Contact support</a></>}</p>}
+    {error && !authError && <p ref={alert} tabIndex={edition ? -1 : undefined} role="alert" className="text-sm text-red-800">{error}{priceError && priceReadOnly && <SellerListingPriceSupport/>}{canCorrectPrice && <> <DescribeListingAction/></>}{error===displayedLicenceRefusal&&<> <Link href="/support" className="underline">Contact support</Link> for help with this listing.</>}{error.startsWith('Your legal details need')&&<> <a className="underline" href={LEGAL_IDENTITY_SUPPORT_PATH}>Contact support</a></>}</p>}
     {!busy && <button type="button" disabled={!active} onClick={()=>flow?flow.refreshPublication():setRetry(value=>value+1)} className="block w-fit pt-2 text-sm text-indigo-700 underline">Refresh publication status</button>}
   </section>;
 }
