@@ -5,6 +5,10 @@ import { AxiosError } from 'axios';
 import { api } from '@/api/client';
 import { useAuthStore } from '@/store/auth';
 import { fullCard } from '@/tests/provenanceFixture';
+import getEmpty from '@/tests/fixtures/provenance_contracts/get_empty.json';
+import getDraftOnly from '@/tests/fixtures/provenance_contracts/get_draft_only.json';
+import getConfirmed from '@/tests/fixtures/provenance_contracts/get_confirmed.json';
+import previewResponse from '@/tests/fixtures/provenance_contracts/preview_response.json';
 import { ai, assisted, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
 import { safetyKeys, type SellerState } from '@/api/sellerProvenance';
 import { copy, type TextKey } from './copy';
@@ -47,7 +51,9 @@ const group = (key: TextKey) => within(screen.getByRole('group', { name: copy[ke
 const answer = (key: TextKey, value: TextKey) => fireEvent.click(group(key).getByRole('radio', { name: copy[value][0] }));
 const leave = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
 const failure = (status: number, code: string, missing_required_fields?: string[]) =>
-  new AxiosError('failure', undefined, undefined, undefined, { status, data: { detail: { code, missing_required_fields } } } as never);
+  new AxiosError('failure', undefined, undefined, undefined, {
+    status, data: { detail: { code, missing_required_fields, message: 'Private server message' } },
+  } as never);
 
 async function start(state: SellerState = empty, props: { listingTitle?: string; legalCountry?: string } = {}) {
   mocks.read.mockResolvedValue(state);
@@ -66,6 +72,25 @@ async function preview() {
   click('preview');
   await screen.findByText(copy.publicView[0]);
 }
+
+it('accepts the backend provenance contracts from b31c579a67 and opens each seller form', async () => {
+  const { readProvenance, previewProvenance } = await vi.importActual<typeof import('@/api/sellerProvenance')>('@/api/sellerProvenance');
+  mocks.read.mockImplementation(readProvenance);
+  const get = vi.spyOn(api, 'get');
+  for (const data of [getEmpty, getDraftOnly, getConfirmed]) {
+    const listing = { kind: 'legacy_listing', listing_id: data.target.listing_id } as const;
+    expect(listing).toEqual(data.target);
+    get.mockResolvedValue({ data });
+    const view = render(<SellerProvenance target={listing} />);
+    await screen.findByText(copy.title[0]);
+    if (!data.latest_ai_draft) click('start');
+    expect(field('entity_jurisdiction')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+  }
+  vi.spyOn(api, 'post').mockResolvedValue({ data: previewResponse });
+  expect(await previewProvenance(card)).toEqual(previewResponse);
+});
 
 it('leaves no UI on 404 and only reads when the step is active', async () => {
   mocks.read.mockResolvedValue(null);
@@ -366,11 +391,153 @@ it('invalidates preview and consent on edit, preserving changes across token rot
   expect(localStorage.length).toBe(0);
 });
 
+const changedListing = 'ELIGIBILITY_CANDIDATE_CHANGED';
+const refusals = [
+  ['preview', 409, 'PROVENANCE_LOCKED_LICENSE_REQUIRED', 'PROVENANCE_LOCKED_LICENSE_REQUIRED'],
+  ['save', 429, 'PROVENANCE_DRAFT_QUOTA_EXCEEDED', 'limit'],
+  ['preview', 429, 'PROVENANCE_PREVIEW_QUOTA_EXCEEDED', 'limit'],
+  ['confirm', 429, 'other', 'limit'],
+  ['save', 409, 'PROVENANCE_USE_LISTING_VERSION', 'reloadListing'],
+  ['preview', 409, 'PROVENANCE_VERSION_NOT_ACTIVE', 'reloadListing'],
+  ['confirm', 409, 'INVALID_DERIVED_ATTESTATION_ID', 'reloadListing'],
+  ['confirm', 409, changedListing, changedListing],
+  ['save', 422, 'PROVENANCE_SCHEMA_INVALID', 'checkAnswers'],
+  ['save', 422, 'PROVENANCE_USE_LISTING_VERSION', 'reloadListing'],
+  ['preview', 422, 'PROVENANCE_VERSION_NOT_ACTIVE', 'reloadListing'],
+  ['preview', 422, 'INVALID_TARGET_IDS', 'checkTarget'],
+  ['preview', 422, 'INVALID_DERIVED_ATTESTATION_ID', 'reloadListing'],
+  ['preview', 422, 'INVALID_PRICE', 'checkPrice'],
+  ['preview', 422, 'INVALID_SOURCE_URL', 'checkSource'],
+  ['confirm', 422, 'PROVENANCE_CONFIRM_REQUIRES_PREVIEW', 'checkPreview'],
+  ['preview', 422, 'INVALID_SYNTHETIC_SHARE', 'checkShare'],
+  ['preview', 422, 'unrecognized', 'checkAnswers'],
+  ['preview', 503, 'unrecognized', 'previewUnavailable'],
+] as const;
+
+it.each(refusals)('shows the bilingual %s refusal for %i %s and keeps typed text', async (action, status, code, message) => {
+  mocks.locale = 'zh-Hans';
+  render(<SellerProvenance target={target} />);
+  fireEvent.click(await screen.findByRole('button', { name: /Fill in card/ }));
+  for (const radio of screen.getAllByRole('radio', { name: /^No / })) fireEvent.click(radio);
+  fireEvent.change(screen.getByRole('combobox', { name: /Country of the legal entity/ }), { target: { value: 'ES' } });
+  fireEvent.click(screen.getByRole('radio', { name: /Domestic buyers only/ }));
+  fireEvent.change(screen.getByRole('combobox', { name: /Rights assurance/ }), { target: { value: 'self_attested' } });
+  const notes = () => screen.getByRole('textbox', { name: /Seller notes/ }) as HTMLTextAreaElement;
+  fireEvent.change(notes(), { target: { value: '  My notes  ' } });
+  if (action === 'confirm') {
+    fireEvent.click(screen.getByRole('button', { name: /Preview card/ }));
+    fireEvent.click(await screen.findByRole('checkbox'));
+  }
+  mocks[action].mockRejectedValueOnce(failure(status, code));
+  fireEvent.click(screen.getByRole('button', { name: copy[action].join(' ') }));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toBe(copy[message].join(' '));
+  expect(notes().value).toBe('  My notes  ');
+  expect(leave()).toBe(false);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+});
+
+it('renews a changed candidate and confirms with the original answers', async () => {
+  await start();
+  fill();
+  set('seller_notes', 'Preserve me');
+  await preview();
+  mocks.confirm.mockRejectedValueOnce(failure(409, changedListing));
+  fireEvent.click(screen.getByRole('checkbox'));
+  click('confirm');
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'The listing changed. Check the saved listing and your answers, then create a new preview.',
+  );
+  expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Preserve me');
+  const renewed = { ...receipt, preview_token: 'renewed-preview-token' };
+  mocks.preview.mockResolvedValueOnce(renewed);
+  fireEvent.click(screen.getByRole('button', { name: 'Create a new preview' }));
+  fireEvent.click(await screen.findByRole('checkbox'));
+  click('confirm');
+  await screen.findByText(copy.confirmed[0]);
+  expect(mocks.preview).toHaveBeenCalledTimes(2);
+  expect(mocks.preview.mock.calls[1][0]).toEqual(mocks.preview.mock.calls[0][0]);
+  expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({ seller_notes: 'Preserve me' }), renewed);
+});
+
 it.each([
-  [409, 'ELIGIBILITY_CANDIDATE_CHANGED'], [409, 'PROVENANCE_DRAFT_HASH_MISMATCH'],
+  ['gpt， mistral.ai', true],
+  ['gpt.4, mistral', false],
+] as const)('handles a schema refusal without paths for model families %s', async (value, address) => {
+  await start();
+  fill();
+  set('frontier_model_mixing', 'mixed');
+  set('frontier_model_families', value);
+  mocks.preview.mockRejectedValueOnce(failure(422, 'PROVENANCE_SCHEMA_INVALID'));
+  click('preview');
+  const alert = await screen.findByRole('alert');
+  expect(field('frontier_model_families').getAttribute('aria-invalid')).toBe(String(address));
+  if (address) {
+    expect(screen.getByText('Write model names without web addresses, for example mistral instead of mistral.ai.')).toBeTruthy();
+  } else {
+    expect(alert.textContent).toBe('Check your card answers and try again.');
+  }
+});
+
+it('marks only answered fields when a draft refusal lists all confirmation requirements', async () => {
+  await start();
+  set('rights_attestation_status', 'self_attested');
+  set('entity_jurisdiction', 'ES');
+  mocks.save.mockRejectedValueOnce(failure(422, 'PROVENANCE_SCHEMA_INVALID', getEmpty.missing_required_fields));
+  click('save');
+  const alert = await screen.findByRole('alert');
+  expect(field('entity_jurisdiction').getAttribute('aria-invalid')).toBe('true');
+  for (const key of [...safetyKeys, 'export_attestation'] as const) {
+    expect(group(key).queryByText(copy.checkField[0])).toBeNull();
+    expect(alert.textContent).not.toContain(copy[key][0]);
+  }
+});
+
+it('marks each backend privacy path on the right control after confirmation fails', async () => {
+  await start();
+  fill();
+  await preview();
+  const paths = [
+    'privacy_and_consent.entity_jurisdiction', 'privacy_and_consent.export_attestation',
+    ...safetyKeys.map(key => 'privacy_and_consent.safety_declarations.' + key),
+  ];
+  mocks.confirm.mockRejectedValueOnce(failure(422, 'PROVENANCE_SCHEMA_INVALID', [...paths, paths[2], 'unknown']));
+  fireEvent.click(screen.getByRole('checkbox'));
+  click('confirm');
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain(copy.invalid[0]);
+  expect(alert.textContent).not.toContain('unknown');
+  expect(field('entity_jurisdiction').getAttribute('aria-invalid')).toBe('true');
+  for (const key of [...safetyKeys, 'export_attestation'] as const) {
+    expect(group(key).getByRole('radio', { checked: true }).getAttribute('aria-invalid')).toBe('true');
+    expect(group(key).getByText(copy.checkField[0])).toBeTruthy();
+    expect(alert.textContent).toContain(copy[key][0]);
+  }
+  expect(field('seller_notes').getAttribute('aria-invalid')).toBe('false');
+  expect(screen.queryByText(copy.complete[0])).toBeNull();
+});
+
+it.each([
+  ['INVALID_COLLECTION_WINDOW', 'collection_window_end', 'dateError'],
+  ['INVALID_SYNTHETIC_SHARE', 'synthetic_share_pct', 'shareError'],
+] as const)('highlights %s even without field names', async (code, key, hint) => {
+  await start();
+  fill();
+  set('human_synthetic_split', 'hybrid');
+  set('synthetic_share_pct', '25');
+  mocks.preview.mockRejectedValueOnce(failure(422, code));
+  click('preview');
+  await screen.findByText(copy.invalid[0]);
+  expect(field(key).getAttribute('aria-invalid')).toBe('true');
+  expect(screen.getByText(copy[hint][0])).toBeTruthy();
+  expect((field('synthetic_share_pct') as HTMLInputElement).value).toBe('25');
+});
+
+it.each([
+  [409, 'PROVENANCE_DRAFT_HASH_MISMATCH'],
   [409, 'PROVENANCE_PREVIEW_INVALID_OR_EXPIRED'], [403, 'CSRF_REQUIRED'],
   [403, 'ELIGIBILITY_RED_ZONE_BLOCKED'], [409, 'ELIGIBILITY_AMBER_REVIEW_REQUIRED'],
-  [503, 'ELIGIBILITY_STATE_UNAVAILABLE'], [422, 'missing'],
+  [503, 'ELIGIBILITY_STATE_UNAVAILABLE'],
 ] as const)('handles %i %s without losing the input or reusing the token', async (status, code) => {
   await start();
   fill();
@@ -382,11 +549,6 @@ it.each([
   expect((await screen.findByRole('alert')).textContent).toContain(copy[code][0]);
   expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Preserve me');
   expect(screen.queryByRole('checkbox')).toBeNull();
-  if (status === 422) {
-    expect(screen.getByRole('alert').textContent).toContain(copy.biometrics[0]);
-    expect(screen.queryByText(copy.complete[0])).toBeNull();
-    expect(screen.getAllByText(/Still needed to confirm/)).toHaveLength(1);
-  }
   if (code === 'PROVENANCE_PREVIEW_INVALID_OR_EXPIRED') {
     click('renew');
     await screen.findByText(copy.publicView[0]);
