@@ -34,17 +34,20 @@ it.each([
   const notice = within(heading.parentElement!);
   expect(screen.getByLabelText('Bucket region').compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(heading.compareDocumentPosition(screen.getByText('Disclosure version v1')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(notice.getByText(/ai.market does not copy or store them/)).toBeTruthy();
-  expect(notice.getByText(/cross-border transfer/)).toBeTruthy();
+  expect(notice.getByText('Your files stay in your bucket in the region you choose. ai.market does not copy or store them, except public sample files you choose to upload. It keeps file names, sizes and listing details.')).toBeTruthy();
+  expect(notice.getByText('Buyers download files directly from your bucket. If a buyer is in another country or region, this can be a cross-border transfer.')).toBeTruthy();
   expect(notice.getByText(/if its region is listed/)).toBeTruthy();
   expect(notice.getByText(/This is not legal advice/)).toBeTruthy();
   expect(notice.getByRole('link', {name: 'Terms and Conditions 7.3, 9.1 and 9.3'}).getAttribute('href')).toBe('/legal/terms');
   const chinese = notice.getByText('您的数据存在哪里，传到哪里').closest('details')!;
   expect(chinese.lang).toBe('zh-Hans');
   chinese.open = true;
-  for (const text of [/文件名、文件大小和上架信息/, /跨境传输/, /不提供中国大陆地域/, /出口管制及制裁/, /这不是法律建议/]) {
-    expect(within(chinese).getByText(text)).toBeTruthy();
-  }
+  const name = oss ? '存储空间' : '存储桶';
+  expect(within(chinese).getByText(`您的文件保留在您所选地域的自有${name}中。除您选择上传的公开样本文件外，ai.market 不复制或存储这些文件。ai.market 会保留文件名、文件大小和上架信息。`)).toBeTruthy();
+  expect(within(chinese).getByText(`买家直接从您的${name}下载文件。如果买家在另一个国家或地区，这可能构成数据跨境传输。`)).toBeTruthy();
+  expect(within(chinese).getByText(`只能连接列表中的地域。不提供中国大陆地域。香港或新加坡的地域在列表中时，您可以使用该地域的${name}。`)).toBeTruthy();
+  expect(within(chinese).getByText(/^您必须有权将您的数据传到境外，.*出口管制及制裁规定。/)).toBeTruthy();
+  expect(within(chinese).getByText(/这不是法律建议/)).toBeTruthy();
   expect(within(chinese).getByRole('link', {name: '《条款和条件》第 7.3、9.1 和 9.3 条'}).getAttribute('href')).toBe('/legal/terms');
 
   const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), {target: {value}});
