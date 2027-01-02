@@ -1,12 +1,14 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import axios from 'axios';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { editionCopy, editionError } from '@/lib/i18n/workspace-editions';
 import type { Edition } from '@/lib/workspaceEditions';
 import type { PublicationReceipt } from '@/api/sellerListingPublication';
 import { EditionFields, validateEdition } from './EditionFields';
 import { useListingFlow } from './GuidedListingFlow';
+import { DraftChangedError } from './SellerListingDraftStore';
 
 interface Attempt extends Edition {
   requestId?: string;
@@ -69,7 +71,13 @@ export default function PublishUpdate({item, account, active}: {
         requestId, request.signal);
       if (!request.signal.aborted) remember();
     } catch (failure) {
-      if (!request.signal.aborted) setError(editionError(failure, copy));
+      if (!request.signal.aborted) {
+        const status = axios.isAxiosError(failure) ? failure.response?.status : undefined;
+        if (failure instanceof DraftChangedError || (status && status >= 400 && status < 500)) {
+          remember({...attempt, requestId: undefined});
+        }
+        setError(editionError(failure, copy));
+      }
     } finally {
       action.current = null;
       setBusy(false);
@@ -85,7 +93,8 @@ export default function PublishUpdate({item, account, active}: {
     </button>
     {attempt && <form className="mt-4 max-w-xl space-y-4 rounded-lg border border-gray-200 p-4" noValidate
       aria-label={copy.title(item.title)} onSubmit={event => {event.preventDefault(); void submit();}}>
-      <EditionFields value={attempt} onChange={value => remember(value)} disabled={busy} error={error} focus />
+      <EditionFields value={attempt} onChange={value => remember({...value, requestId: undefined})}
+        disabled={busy} error={error} focus />
       <div className="flex items-center gap-4">
         <button type="submit" disabled={busy || flow?.listingDirty || flow?.polishBusy}
           className="rounded-lg bg-indigo-700 px-4 py-2 text-sm text-white disabled:opacity-50">{copy.start}</button>

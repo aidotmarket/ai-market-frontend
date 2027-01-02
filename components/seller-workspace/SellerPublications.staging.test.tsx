@@ -261,11 +261,31 @@ it('validates the name and note, then retries the same native request and opens 
 });
 
 it.each([
+  ['Edition name', '1.2'], ['What changed', 'Revised totals'],
+])('keeps the request ID after a 503 but renews it after editing %s and reloading', async (field, value) => {
+  await startEdition();
+  nativePost.mockRejectedValue(refusal('Unavailable', 503));
+  const submit = async () => {
+    fireEvent.click(button('Choose new files'));
+    await screen.findByText('The update could not be confirmed. Try again.');
+    return (nativePost.mock.lastCall![1] as {request_id: string}).request_id;
+  };
+  const first = await submit();
+  expect(first).toEqual(expect.any(String));
+  expect(await submit()).toBe(first);
+  fireEvent.change(screen.getByLabelText(field), {target:{value}});
+  cleanup();
+  render(<EditionEntry />);
+  expect((await screen.findByLabelText<HTMLInputElement | HTMLTextAreaElement>(field)).value).toBe(value);
+  expect(await submit()).not.toBe(first);
+});
+
+it.each([
   ['EDITION_NAME_TAKEN','already in use'], ['EDITION_FILES_UNCHANGED','match the previous edition'],
   ['STALE_BASE_VERSION','listing changed'], ['DRAFT_IN_PROGRESS','draft in progress'],
   ['EDITION_DISABLED','unavailable right now'], ['STATE_STALE','no longer live'],
   ['AUTHORITY_REVIEW_REQUIRED','authority review'], ['contact','Remove contact details'],
-])('keeps the form, focus and request identity after %s and a reload', async (code, message) => {
+])('keeps the form and focus but renews the request ID after %s and a reload', async (code, message) => {
   await startEdition();
   const failure = code === 'contact' ? new AxiosError('invalid',undefined,undefined,undefined,
     {status:422,data:{detail:[{msg:'Value error, Contact details are not allowed in the change note.'}]}} as never)
@@ -280,11 +300,10 @@ it.each([
   expect(screen.getByLabelText<HTMLTextAreaElement>('What changed').value).toBe(edition.whats_changed);
   fireEvent.click(button('Choose new files'));
   await screen.findByText(new RegExp(message));
-  expect(nativePost.mock.calls[1][1]).toEqual(nativePost.mock.calls[0][1]);
-  fireEvent.change(screen.getByLabelText('Edition name'), {target:{value:'1.2'}});
-  fireEvent.click(button('Choose new files'));
-  await screen.findByText(new RegExp(message));
-  expect(nativePost.mock.calls[2][1]).not.toEqual(nativePost.mock.calls[0][1]);
+  expect(nativePost.mock.calls[1][1]).toMatchObject({request_id: expect.any(String)});
+  expect(nativePost.mock.calls[1][1]).not.toMatchObject({
+    request_id: (nativePost.mock.calls[0][1] as {request_id: string}).request_id,
+  });
 });
 
 it('locks an approved edition on reload and returns to a new update form', async () => {

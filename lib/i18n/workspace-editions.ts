@@ -55,7 +55,7 @@ const zh: typeof en = {
   opening: '正在打开草稿…',
   cancel: '取消',
   locked: '标题、价格、许可协议、分类和标签与已发布的商品一致。',
-  approved: '此更新已获批准，无法再编辑。',
+  approved: '你已确认此更新，无法再编辑。',
   restart: '重新开始更新',
   checks: '旧文件的检查结果和质量信息不会沿用到新版本。',
   buyers: '之前的买家会保留已购买的文件，并收到新版本上线的邮件通知。他们不会获得新文件。',
@@ -86,7 +86,7 @@ const zh: typeof en = {
 
 export const editionCopy = (locale: string) => locale === 'zh-Hans' ? zh : en;
 
-export function editionError(error: unknown, copy: typeof en) {
+export function editionError(error: unknown, copy: typeof en, fallback = copy.failure) {
   if (axios.isAxiosError(error)) {
     const detail = error.response?.data?.detail;
     const code = typeof detail === 'string' ? detail : detail?.code;
@@ -96,5 +96,5 @@ export function editionError(error: unknown, copy: typeof en) {
     )) return copy.contact;
     if (error.response?.status === 404) return copy.errors.EDITION_DISABLED;
   }
-  return copy.failure;
+  return fallback;
 }

@@ -153,7 +153,7 @@ export default function SellerPublication({connection,approval,firstPublicationP
         const conflict = axios.isAxiosError(failure) && failure.response?.status === 409;
         setStale(conflict);
         if (conflict) setPublicationUnresolved(false);
-        setError(editionError(failure,copy));
+        setError(editionError(failure,copy,conflict ? copy.restart : copy.failure));
       } else if (provenance) {
         setPublicationUnresolved(false);setError(provenance);
       } else if (licenseSelectionInvalid(failure)) {

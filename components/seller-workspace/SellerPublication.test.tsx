@@ -579,8 +579,13 @@ it.each(['aws','r2'] as const)('leaves %s publication unchanged',async provider 
   expect(api.publishListing).toHaveBeenCalledExactlyOnceWith(approval,expect.any(String),expect.any(AbortSignal),undefined);
 });
 
-it('explains the effects once and requires fresh signing before publishing an edition', async () => {
+it.each([
+  ['en', 'EDITION_FILES_UNCHANGED', 'These files match the previous edition'],
+  ['en', 'Listing changed', 'Start the update again'],
+  ['zh-CN', 'Listing changed', '重新开始更新'],
+])('requires fresh signing and handles an edition conflict in %s (%s)', async (language, detail, message) => {
   vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  vi.spyOn(window.navigator,'language','get').mockReturnValue(language);
   useAuthStore.setState({user:{id:id(99)} as User,token:'synthetic-session'});
   const prepared=instrument();
   const row={...prepared, binding:{...prepared.binding,base_version_id:id(53)},
@@ -592,15 +597,17 @@ it('explains the effects once and requires fresh signing before publishing an ed
   };
   const lookup=vi.spyOn(nativeClient,'get').mockResolvedValue({data:row});
   render(<SellerPublication approval={named} active rendered/>);
-  const publish=await screen.findByRole<HTMLButtonElement>('button',{name:'Publish this edition'});
+  const publish=await screen.findByRole<HTMLButtonElement>('button',{name:/Publish this edition|发布此版本/});
   expect(publish.disabled).toBe(true);
-  expect(screen.getAllByText('Earlier buyers keep the files they bought and get an email that a new edition is available. They do not get the new files.')).toHaveLength(1);
-  expect(screen.getByText('Checks and quality details for the previous files do not carry over.')).toBeTruthy();
+  if (language === 'en') {
+    expect(screen.getAllByText('Earlier buyers keep the files they bought and get an email that a new edition is available. They do not get the new files.')).toHaveLength(1);
+    expect(screen.getByText('Checks and quality details for the previous files do not carry over.')).toBeTruthy();
+  }
   lookup.mockResolvedValue({data:{...row,status:'signed',signing_required:false,acceptance_id:id(20),signed_coverage_hash:hash}});
   fireEvent.click(await screen.findByRole('button',{name:'Refresh preparation status'}));
   await waitFor(()=>expect(publish.disabled).toBe(false));
-  api.publishListing.mockRejectedValueOnce({isAxiosError:true,response:{status:409,data:{detail:'EDITION_FILES_UNCHANGED'}}});
+  api.publishListing.mockRejectedValueOnce({isAxiosError:true,response:{status:409,data:{detail}}});
   fireEvent.click(publish);
-  expect(await screen.findByText(/These files match the previous edition/)).toBeTruthy();
+  expect(await screen.findByText(new RegExp(message))).toBeTruthy();
   expect(publish.disabled).toBe(true);
 });
