@@ -35,6 +35,8 @@ beforeEach(()=>{
 });
 describe('checklist reads owned at the workspace page',()=>{
  it('keeps Review usable when the seller reason codes are malformed',async()=>{
+  const token=useAuthStore.getState().token;
+  useAuthStore.setState({token:'seller'});
   mocks.draft={...(mocks.draft as object),draft_id:target.draft_id};
   mocks.review.mockResolvedValue({draft_version:2,source_version:1,fields:{title:'Sales'},rendered_html:'<p>Sales</p>',missing_fields:[],approval:null});
   const get=vi.spyOn(api,'get').mockResolvedValue({data:{...empty,seller_visible_reason_codes:[{}]}});
@@ -48,7 +50,7 @@ describe('checklist reads owned at the workspace page',()=>{
    await waitFor(()=>expect(refresh.disabled).toBe(false));
    fireEvent.click(refresh);
    await waitFor(()=>expect(mocks.review).toHaveBeenCalledTimes(2));
-  } finally { get.mockRestore(); }
+  } finally { get.mockRestore(); useAuthStore.setState({token}); }
  });
  it('opens the optional card for this workspace draft and guards replacement of unsaved answers',async()=>{
   mocks.draft={...(mocks.draft as object),draft_id:target.draft_id};
