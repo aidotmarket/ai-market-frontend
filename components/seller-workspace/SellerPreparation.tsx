@@ -2,6 +2,8 @@
 import {useEffect,useRef,useState} from 'react';
 import Link from 'next/link';
 import {sampleAmendmentError, sampleAmendmentErrorCode, sampleAmendmentLicenceRefusal} from "@/lib/listing-action-error";
+import {editionCopy,editionError} from '@/lib/i18n/workspace-editions';
+import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {authSessionIdentity,useAuthStore} from '@/store/auth';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
@@ -55,6 +57,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
       }
     } finally {if(action.current===controller){action.current=null;setBusy(false);}}
   }
+  const copy = editionCopy(useAllAILocale());
   const authError=nativeAuthError(error);
   const licenceRefusal=approval.sample_amendment ? sampleAmendmentLicenceRefusal(error) : undefined;
   if(unavailable)return allowPreparation ? null :
@@ -64,9 +67,9 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     <p role="status">{published?preparationStatus.published:value?preparationStatus[value.status]:loaded?(allowPreparation?'Ready to prepare your listing for publishing':'No signed licence preparation was found for this approval.'):'Checking listing status…'}</p>
     {approval.sample_amendment && !published && value?.binding.licence_carry && <p className="text-sm text-gray-700">Your existing licence acceptance covers this sample change.</p>}
     {approval.sample_amendment && !published && value?.signing_required && <p className="text-sm text-gray-700">Sign the licence for the existing paid files before publishing the sample change.</p>}
-    {!published&&justSigned&&<p role="status">Licence signed. Your listing is not published yet. Select Publish this listing when you’re ready.</p>}
+    {!published&&justSigned&&<p role="status">{approval.new_edition ? copy.signed : 'Licence signed. Your listing is not published yet. Select Publish this listing when you’re ready.'}</p>}
     {!published&&allowPreparation&&loaded&&!value&&<button disabled={!active||busy||publicationBlocked} onClick={()=>void prepare()}>{busy?'Preparing…':'Prepare for publishing'}</button>}
-    {!!error&&!authError&&<p role="alert">{licenseSelectionInvalid(error) ? LICENSE_SELECTION_INVALID : licenceRefusal ? <>{licenceRefusal} <Link href="/support" className="underline">Contact support</Link> for help with this listing.</> : approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
+    {!!error&&!authError&&<p role="alert">{approval.new_edition ? editionError(error,copy) : licenseSelectionInvalid(error) ? LICENSE_SELECTION_INVALID : licenceRefusal ? <>{licenceRefusal} <Link href="/support" className="underline">Contact support</Link> for help with this listing.</> : approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {!busy&&<button disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>}
     {!published&&active&&value?.status==='prepared'&&value.license_selection&&<WorkspaceBatchSigning preparation={value as SigningInstrument} onSigned={rows=>{const signed=rows.find(row=>row.id===value.id);if(signed){const next={...value,...signed};setValue(next);setJustSigned(true);changed.current(next);}}}/>}

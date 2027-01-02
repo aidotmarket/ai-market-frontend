@@ -9,6 +9,7 @@ import NativeSellerAuth from '@/components/NativeSellerAuth';
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {useListingFlow} from './GuidedListingFlow';
 import {publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
+import {editionCopy,editionError} from '@/lib/i18n/workspace-editions';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
 import SellerPublication from './SellerPublication';
 import { approveListingReview, canApproveReviewLicense, SAMPLE_AMENDMENT_CONFIRMATION, reviewConfirmationKeys, type ListingReview } from '@/api/sellerListingReview';
@@ -22,7 +23,8 @@ import { PolishApprovalRecovery } from './PolishApprovalRecovery';
 import { pendingPolishAccept, usePendingPolishAccept } from './pendingPolishAccept';
 
 export default function SellerApproval({review, connection, active, rendered,disabled=false,standalone=false,showSample,onPublished,onDisabled}: {review: ListingReview; connection?: SellerWorkspaceConnection; active: boolean; rendered: boolean;disabled?:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
-  const priceCopy=publicListingPriceCopy[useAllAILocale()];
+  const locale = useAllAILocale();
+  const priceCopy=publicListingPriceCopy[locale];
   const workspaceFlow=useListingFlow();
   const flow=standalone ? null : workspaceFlow;
   const draftStore = useOptionalSellerListingDraft();
@@ -55,7 +57,7 @@ export default function SellerApproval({review, connection, active, rendered,dis
   const standaloneCapability = useEvaluationOnlyLicenceCapability(active && evaluationOnly && !flow);
   const evaluationOnlyEnabled = flow?.evaluationOnlyEnabled ?? standaloneCapability;
   const stock = useEvaluationOnlyStockVerification(selection, active && !receipt && evaluationOnlyEnabled);
-  const ready = stock.ready && active && rendered && !disabled && confirmed &&
+  const ready = !flow?.editionLocked && stock.ready && active && rendered && !disabled && confirmed &&
     (amendment || signoffAtLicence ? canApproveReviewLicense(review) : true) &&
     !stale && !receipt && !polishRefusal && !flow?.polishBusy && !pendingAccept;
   async function approve(event: React.FormEvent) {
@@ -83,7 +85,10 @@ export default function SellerApproval({review, connection, active, rendered,dis
       if (!amendment && polishEnabled && !reviewNetworkFailure(failure)) identity.current = null;
       setAuthError(nativeAuthError(failure));
       const priceRefusal=publicPriceRefusal(failure,priceCopy);
-      if (licenseSelectionInvalid(failure)) setError(LICENSE_SELECTION_INVALID);
+      if (review.new_edition) {
+        setStale(axios.isAxiosError(failure) && failure.response?.status === 409);
+        setError(editionError(failure,editionCopy(locale)));
+      } else if (licenseSelectionInvalid(failure)) setError(LICENSE_SELECTION_INVALID);
       else if (priceRefusal) setError(priceRefusal);
       else if (axios.isAxiosError(failure) && failure.response?.status === 409) {
         const refusal = reviewError(failure);

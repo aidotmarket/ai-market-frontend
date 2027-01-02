@@ -2,7 +2,8 @@ import {refuseCorrectionFields, refusePlatformCorrection} from '@/lib/publicPres
 import axios from 'axios';
 import {nativeRead,nativeWrite,uuid} from './connector-seller-settings';
 import { api } from './client';
-import type { SampleAmendmentDraft, ListingDraftContent } from './sellerListingDraft';
+import {isEdition, workspaceEditionsEnabled, type Edition} from '@/lib/workspaceEditions';
+import type { SampleAmendmentDraft, ListingDraftContent, SavedListingDraft } from './sellerListingDraft';
 import {isCompleteLicenseSelection,isSignableLicenseSelection,type LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
 export const CONFIRMATION_KEYS = ['ownership_confirmed', 'privacy_confirmed', 'price_license_confirmed', 'public_disclosure_confirmed'] as const;
@@ -40,6 +41,7 @@ export interface ApprovalReceipt extends ListingAuthorityReferences {
   base_listing_version_id?: string | null;
   listing_id?: string | null;
   sample_amendment?: SampleAmendmentBinding;
+  new_edition?: Edition;
   source_hash?: string;
   id: string; review_hash: string; render_hash: string; draft_version: number; source_version: number;
   approved_at: string; sample_decision: 'none' | 'member_files';
@@ -54,6 +56,7 @@ export interface ListingReview extends ListingAuthorityReferences {
   draft_version: number; source_version: number; presentation_version: string; review_hash: string;
   missing_fields: string[]; approval_available: boolean; sample_status?: SampleStatus;
   sample_amendment?: SampleAmendmentBinding;
+  new_edition?: Edition;
   sample_decision?: 'none' | 'member_files'; sample_object_indices?: number[];
   rendered_html: string; render_hash: string;
   confirmation_version: 'seller-listing-confirmation-v1' | 'seller-listing-confirmation-v2' | 'seller-listing-confirmation-v3' | typeof LISTING_CONFIRMATION_V4 | typeof WORKSPACE_SAMPLE_CONFIRMATION | typeof SAMPLE_AMENDMENT_CONFIRMATION;
@@ -314,13 +317,35 @@ export async function reviewSampleAmendment(draft: SampleAmendmentDraft, choice:
   return {...verified, approval: bindAmendmentApproval(review.approval, verified)};
 }
 
-export async function readListingReview(signal: AbortSignal, draft_id?: string | null): Promise<ListingReview> {
+function verifyEditionReview(review: ListingReview, draft?: SavedListingDraft) {
+  if (review.new_edition === undefined && draft?.purpose !== 'new_edition') return;
+  if (!workspaceEditionsEnabled() || !isEdition(review.new_edition) || review.sample_amendment ||
+      Object.keys(review.new_edition).length !== 2 || !/^[a-f0-9]{64}$/.test(review.review_hash) ||
+      !review.fields || typeof review.fields.title !== 'string' || !review.fields.title.trim() ||
+      !Array.isArray(review.missing_fields) || typeof review.approval_available !== 'boolean' ||
+      !uuid(review.draft_id) || !uuid(review.listing_id) || !uuid(review.base_listing_version_id) ||
+      !Number.isSafeInteger(review.draft_version) || review.draft_version < 1 ||
+      !Number.isSafeInteger(review.source_version) || review.source_version < 1 ||
+      (review.approval && !uuid(review.approval.id)) ||
+      (draft && (draft.purpose !== 'new_edition' || draft.draft_id !== review.draft_id ||
+        draft.listing_id !== review.listing_id || draft.base_listing_version_id !== review.base_listing_version_id ||
+        (draft.version === review.draft_version && (draft.content.edition_name !== review.new_edition.edition_name ||
+          draft.content.whats_changed !== review.new_edition.whats_changed)))))
+    throw new Error('Edition review could not be verified');
+}
+
+function editionBinding(review: ListingReview) {
+  return review.new_edition ? {new_edition: review.new_edition, listing_id: review.listing_id} : {};
+}
+
+export async function readListingReview(signal: AbortSignal, draft_id?: string | null, draft?: SavedListingDraft): Promise<ListingReview> {
   const review: ListingReview & { sample_files?: Array<ReviewSampleFile & { state: string }> } = (await api.get('/seller-workspace/listing-review', {signal,...(draft_id ? {params:{draft_id}} : {})})).data;
   refuseCorrectionFields(review);
   if (review.fields !== undefined) refuseCorrectionFields(review.fields);
   if (review.approval) refuseCorrectionFields(review.approval);
   if (review.license_selection) refusePlatformCorrection(review.license_selection);
   if (draft_id && review.draft_id !== draft_id) throw new Error('Saved review could not be verified');
+  verifyEditionReview(review, draft);
   await verifyReviewRender(review, signal);
   const sampleDecision=review.sample_decision??'none';
   const workspaceSamples = usesWorkspaceSampleContract(review);
@@ -367,7 +392,7 @@ export async function readListingReview(signal: AbortSignal, draft_id?: string |
       (review.license_selection && !sameLicenseSelection(review.approval.license_selection, review.license_selection))))
     throw new Error('Saved review could not be verified');
   if (review.approval && amendment) review.approval = bindAmendmentApproval(review.approval, review);
-  else if (review.approval) review.approval = {...review.approval, draft_id:review.draft_id,
+  else if (review.approval) review.approval = {...review.approval, ...editionBinding(review), draft_id:review.draft_id,
     ...(review.base_listing_version_id ? {base_listing_version_id:review.base_listing_version_id} : {}),
     ...(review.covenant_confirmed_at ? {covenant_confirmed_at:review.covenant_confirmed_at} : {})};
   return review;
@@ -405,7 +430,8 @@ export async function approveListingReview(review: ListingReview, request_id: st
       receipt.sample_decision !== sampleDecision || signal.aborted ||
       (review.license_selection && !sameLicenseSelection(receipt.license_selection, review.license_selection)))
     throw new Error('Approval could not be verified');
-  return {...receipt,draft_id:review.draft_id,...(review.base_listing_version_id ? {base_listing_version_id:review.base_listing_version_id} : {}),...(review.covenant_confirmed_at ? {covenant_confirmed_at:review.covenant_confirmed_at} : {})};
+  if (review.new_edition && !uuid(receipt.id)) throw new Error('Edition approval could not be verified');
+  return {...receipt,...editionBinding(review),draft_id:review.draft_id,...(review.base_listing_version_id ? {base_listing_version_id:review.base_listing_version_id} : {}),...(review.covenant_confirmed_at ? {covenant_confirmed_at:review.covenant_confirmed_at} : {})};
 }
 
 export function listingReviewErrorReason(error: unknown): string {

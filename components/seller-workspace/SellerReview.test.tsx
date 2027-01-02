@@ -171,3 +171,16 @@ it.each([
   await screen.findByText(/Price: .*249.99/);
   expect(screen.getByText(new RegExp(guidance.replace('$','\\$')))).toBeTruthy();
 });
+
+it('shows the saved edition name and the note as plain text in the review', async () => {
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  api.readListingReview.mockResolvedValue({fields:{title:'Sales',description:'Weekly totals',price:'25'},
+    new_edition:{edition_name:'Spring 2',whats_changed:'<b>New rows</b>'},rendered_html:'<p>Sales</p>',
+    approval_available:false,missing_fields:[]});
+  const {container}=render(<SellerReview active enabled />);
+  expect(await screen.findByText('Edition name')).toBeTruthy();
+  expect(screen.getByText('Spring 2')).toBeTruthy();
+  expect(screen.getByText('What changed')).toBeTruthy();
+  expect(screen.getByText('<b>New rows</b>')).toBeTruthy();
+  expect(container.querySelector('b')).toBeNull();
+});

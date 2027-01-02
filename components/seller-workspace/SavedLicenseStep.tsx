@@ -1,4 +1,8 @@
 'use client';
+import {useAllAILocale} from '@/components/allai/AllAIContext';
+import {editionCopy} from '@/lib/i18n/workspace-editions';
+import {workspaceEditionsEnabled} from '@/lib/workspaceEditions';
+import {aiUseModeDisplaySummary} from '@/api/listingLicenses';
 import {useEffect,useRef,useState} from 'react';
 import axios from 'axios';
 import {isPlainListingMessage,listingDraftError} from '@/lib/listing-action-error';
@@ -12,6 +16,8 @@ import SellerLicenseSelection,{type IdentityState} from './SellerLicenseSelectio
 
 export default function SavedLicenseStep(){
   const store=useSellerListingDraft();const flow=useListingFlow();
+  const copy = editionCopy(useAllAILocale());
+  const edition = workspaceEditionsEnabled() && store.draft?.purpose === 'new_edition';
   const [edited,setEdited]=useState<LicenseSelection|null>(null);
   const value=edited??store.draft?.content.license_selection??createStandardSelection();
   const [alreadyPublished,setAlreadyPublished]=useState(false);
@@ -32,6 +38,11 @@ export default function SavedLicenseStep(){
       setError(licenseSelectionInvalid(failure) ? LICENSE_SELECTION_INVALID : draftFailure?.message??(code==='required'?'Save your legal name and country before saving the licence choice.':code==='conflict'?'Your legal details need a quick check by support before saving.':isPlainListingMessage(detail)?detail:'Licence choice could not be saved. Retry before continuing.'));
     }finally{setBusy(false);}
   }
+  if (edition && store.loaded) return <section className="space-y-3">
+    <p>{copy.locked}</p>
+    <p>{store.draft?.content.license} {store.draft?.content.license_selection && aiUseModeDisplaySummary(value)}</p>
+    <button type="button" className="text-indigo-700 underline" onClick={()=>flow?.navigate('listing')}>{copy.edit}</button>
+  </section>;
   if(!flow?.licensesEnabled && !licenceBlocked)return <><p>Licences are off in this Workspace. Continue to Describe and price to enter your licence.</p><button onClick={()=>flow?.navigate('listing')}>Next: Describe and price →</button></>;
   if(!store.available)return <p role="status">Saved drafts are unavailable in this Workspace, so your licence choice cannot be saved. Continue to Describe and price to prepare your listing, then return when saved drafts are available. <button onClick={()=>flow?.navigate('listing')}>Continue to Describe and price →</button></p>;
   if(!store.loaded)return <p role="status">{store.error?'Your saved draft could not be loaded. Retry before choosing a licence.':'Loading your saved licence choice…'} {store.error&&<button onClick={store.retry}>Retry</button>}</p>;

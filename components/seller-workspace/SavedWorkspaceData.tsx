@@ -115,7 +115,7 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
       // An uncertain retry must retain its entire request, even if a read has
       // since learned the draft created by the original null save.
       if (!pending.current || pending.current.serialized !== serialized)
-        pending.current = {serialized, id:crypto.randomUUID(), version:version.current, draftId:observedDraftId, targetId:draft?.authority_version_id?draft.draft_id??undefined:undefined};
+        pending.current = {serialized, id:crypto.randomUUID(), version:version.current, draftId:observedDraftId, targetId:draft?.authority_version_id || draft?.purpose === 'new_edition' ? draft.draft_id??undefined:undefined};
       // Bind every save, including an observed empty draft. Only imported drafts
       // need the explicit native target and its lineage authorization.
       const result = await saveListingSource(content, pending.current.version, pending.current.id, pending.current.draftId, pending.current.targetId);

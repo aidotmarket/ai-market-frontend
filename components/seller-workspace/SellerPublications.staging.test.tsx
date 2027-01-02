@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
 import { AxiosError } from 'axios';
 import { api } from '@/api/client';
-import { nativeClient } from '@/api/connector-seller-settings';
+import { nativeClient, nativeSession } from '@/api/connector-seller-settings';
 import { EMPTY_LISTING_DRAFT, type ListingDraftContent, type SavedListingDraft } from '@/api/sellerListingDraft';
 import type { SellerWorkspaceCapabilities } from '@/api/sellerWorkspace';
 import type { PublicationReceipt } from '@/api/sellerListingPublication';
@@ -106,6 +106,7 @@ afterEach(() => {
   cleanup();
   resetSellerListingDraftOwnerForTests();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.mocked(readListingReview).mockReset();
   useAuthStore.setState({ user: null, token: null });
 });
@@ -170,4 +171,161 @@ it('keeps dirty private edits when the seller tries to stage the published descr
   expect(screen.queryByRole('button', { name: 'Open private description draft' })).toBeNull();
   expect(nativePost).not.toHaveBeenCalled();
   expect(document.querySelector<HTMLTextAreaElement>('#seller-listing-title')?.value).toBe('Unsaved private title');
+});
+
+const editionPath = `/seller-workspace/listing-publications/${publication.listing_id}/new-edition`;
+const edition = {edition_name: '1.1', whats_changed: 'Added sales.\nNew totals.'};
+const editionDraft: SavedListingDraft = {
+  ...sampleDraft(), purpose: 'new_edition', content: {...baseContent, ...edition, price: '25', tags: 'sales',
+    license: 'Research', category: 'financial-data'},
+};
+
+function EditionEntry() {
+  const [view, navigate] = useState<WorkspaceView>('manage');
+  return <SellerListingDraftProvider enabled sampleCapability={false}>
+    <GuidedListingFlow view={view} navigate={navigate} capabilities={capabilities} connections={[]}>
+      <output>{view}</output>
+      <button onClick={()=>navigate('listing')}>Edit</button>
+      <div hidden={view !== 'listing'}><SavedListingEditor active={view === 'listing'} /></div>
+      <div hidden={view !== 'manage'}><SellerPublications active={view === 'manage'} enabled /></div>
+    </GuidedListingFlow>
+  </SellerListingDraftProvider>;
+}
+
+async function startEdition() {
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED', 'true');
+  render(<EditionEntry />);
+  fireEvent.click(await screen.findByRole('button', {name:'Publish an update'}));
+  fireEvent.change(screen.getByLabelText('Edition name'), {target:{value: edition.edition_name}});
+  fireEvent.change(screen.getByLabelText('What changed'), {target:{value: edition.whats_changed}});
+}
+
+it.each([undefined, 'TRUE', '1', 'false'])('leaves the live listing and its requests alone for %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED', flag);
+  render(<EditionEntry />);
+  await screen.findByText(publication.title);
+  expect(screen.queryByText('Publish an update')).toBeNull();
+  expect(nativePost).not.toHaveBeenCalled();
+});
+
+it('validates the name and note, then retries the same native request and opens the bound draft', async () => {
+  await startEdition();
+  const name = screen.getByLabelText<HTMLInputElement>('Edition name');
+  const note = screen.getByLabelText<HTMLTextAreaElement>('What changed');
+  const submit = button('Choose new files');
+  for (const invalid of ['', '.1', 'a/b', 'a'.repeat(33), 'redacted', 'a'.repeat(32)]) {
+    fireEvent.change(name, {target:{value:invalid}});
+    fireEvent.click(submit);
+    expect(document.activeElement).toBe(screen.getByRole('alert'));
+  }
+  fireEvent.change(name, {target:{value:' 1.1 '}});
+  for (const invalid of [' ', 'x'.repeat(2001)]) {
+    fireEvent.change(note, {target:{value:invalid}});
+    fireEvent.click(submit);
+    expect(note.value).toBe(invalid);
+  }
+  expect(nativePost).not.toHaveBeenCalled();
+  fireEvent.change(note, {target:{value:edition.whats_changed}});
+  nativePost.mockRejectedValueOnce(new Error('offline')).mockImplementationOnce(async () => {
+    ordinary = editionDraft;
+    return {data:ordinary};
+  });
+  fireEvent.click(submit);
+  await screen.findByText('The update could not be confirmed. Try again.');
+  fireEvent.click(submit);
+  await screen.findByText('data');
+  expect(nativePost).toHaveBeenCalledTimes(2);
+  expect(nativePost.mock.calls[0][1]).toEqual(nativePost.mock.calls[1][1]);
+  expect(nativePost).toHaveBeenCalledWith(editionPath, {...edition, expected_base_version_id: publication.listing_version_id,
+    request_id:expect.any(String),csrf:nativeSession().csrf},expect.anything());
+  expect(screen.getByText('Publish an update: '+publication.title)).toBeTruthy();
+  fireEvent.click(button('Edit'));
+  for (const field of ['Title','Tags','Your price (USD)']) {
+    expect(screen.getByLabelText<HTMLInputElement>(field).readOnly).toBe(true);
+  }
+  expect(screen.getByLabelText<HTMLSelectElement>('Category').disabled).toBe(true);
+  expect(screen.getByText('Research')).toBeTruthy();
+  expect(screen.queryByLabelText('Your license')).toBeNull();
+  fireEvent.change(screen.getByLabelText('Edition name'), {target:{value:'1.2'}});
+  fireEvent.change(screen.getByLabelText('What changed'), {target:{value:'Updated totals'}});
+  nativePut.mockImplementationOnce(async (path, body) => {
+    const patch = (body as {content: ListingDraftContent}).content;
+    ordinary = {...ordinary,version:2,content:{...ordinary.content,...patch}};
+    return {data:{draft:ordinary}};
+  });
+  fireEvent.click(button('Save private draft'));
+  await screen.findByText('Draft saved.');
+  expect(nativePut).toHaveBeenCalledWith(draftPath,expect.objectContaining({draft_id:editionDraft.draft_id,
+    content:expect.objectContaining({edition_name:'1.2',whats_changed:'Updated totals'})}),expect.anything());
+  expect((nativePut.mock.calls[0][1] as {content: ListingDraftContent}).content).not.toHaveProperty('price');
+});
+
+it.each([
+  ['Edition name', '1.2'], ['What changed', 'Revised totals'],
+])('keeps the request ID after a 503 but renews it after editing %s and reloading', async (field, value) => {
+  await startEdition();
+  nativePost.mockRejectedValue(refusal('Unavailable', 503));
+  const submit = async () => {
+    fireEvent.click(button('Choose new files'));
+    await screen.findByText('The update could not be confirmed. Try again.');
+    return (nativePost.mock.lastCall![1] as {request_id: string}).request_id;
+  };
+  const first = await submit();
+  expect(first).toEqual(expect.any(String));
+  expect(await submit()).toBe(first);
+  fireEvent.change(screen.getByLabelText(field), {target:{value}});
+  cleanup();
+  render(<EditionEntry />);
+  expect((await screen.findByLabelText<HTMLInputElement | HTMLTextAreaElement>(field)).value).toBe(value);
+  expect(await submit()).not.toBe(first);
+});
+
+it.each([
+  ['EDITION_NAME_TAKEN','already in use'], ['EDITION_FILES_UNCHANGED','match the previous edition'],
+  ['STALE_BASE_VERSION','listing changed'], ['DRAFT_IN_PROGRESS','draft in progress'],
+  ['EDITION_DISABLED','unavailable right now'], ['STATE_STALE','no longer live'],
+  ['AUTHORITY_REVIEW_REQUIRED','authority review'], ['contact','Remove contact details'],
+])('keeps the form and focus but renews the request ID after %s and a reload', async (code, message) => {
+  await startEdition();
+  const failure = code === 'contact' ? new AxiosError('invalid',undefined,undefined,undefined,
+    {status:422,data:{detail:[{msg:'Value error, Contact details are not allowed in the change note.'}]}} as never)
+    : refusal({code});
+  nativePost.mockRejectedValue(failure);
+  fireEvent.click(button('Choose new files'));
+  const alert = await screen.findByText(new RegExp(message));
+  expect(document.activeElement).toBe(alert);
+  cleanup();
+  render(<EditionEntry />);
+  expect((await screen.findByLabelText<HTMLInputElement>('Edition name')).value).toBe(edition.edition_name);
+  expect(screen.getByLabelText<HTMLTextAreaElement>('What changed').value).toBe(edition.whats_changed);
+  fireEvent.click(button('Choose new files'));
+  await screen.findByText(new RegExp(message));
+  expect(nativePost.mock.calls[1][1]).toMatchObject({request_id: expect.any(String)});
+  expect(nativePost.mock.calls[1][1]).not.toMatchObject({
+    request_id: (nativePost.mock.calls[0][1] as {request_id: string}).request_id,
+  });
+});
+
+it('locks an approved edition on reload and returns to a new update form', async () => {
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  ordinary = {...editionDraft,history:{ever_approved:true,ever_published:false}};
+  render(<EditionEntry />);
+  await screen.findByText('Publish an update');
+  fireEvent.click(button('Edit'));
+  await screen.findByText('This update is approved. You can no longer edit it.');
+  expect(screen.getByLabelText('Edition name').matches(':disabled')).toBe(true);
+  fireEvent.click(button('Start the update again'));
+  expect((await screen.findByLabelText<HTMLInputElement>('Edition name')).value).toBe('1.1');
+});
+
+it('shows the update form and validation in Simplified Chinese', async () => {
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  vi.spyOn(window.navigator,'language','get').mockReturnValue('zh-CN');
+  render(<EditionEntry />);
+  fireEvent.click(await screen.findByRole('button',{name:'发布更新'}));
+  expect(screen.getByLabelText('版本名称')).toBeTruthy();
+  expect(screen.getByLabelText('更新内容')).toBeTruthy();
+  fireEvent.click(button('选择新文件'));
+  expect(screen.getByRole('alert').textContent).toContain('请输入有效的版本名称');
+  expect(nativePost).not.toHaveBeenCalled();
 });

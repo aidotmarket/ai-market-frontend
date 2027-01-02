@@ -1,4 +1,6 @@
 'use client';
+import PublishUpdate from './PublishUpdate';
+import { workspaceEditionsEnabled } from '@/lib/workspaceEditions';
 import Link from 'next/link';
 import axios from 'axios';
 import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor';
@@ -118,6 +120,8 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
             disabled={!!staging} onClick={() => void changeSample(item)}>
             {staging === item.listing_id ? 'Opening sample draft…' : 'Change free sample'}
           </button>}
+        {workspaceEditionsEnabled() && flow && item.status === 'published' && item.is_listed && item.listing_id &&
+          <PublishUpdate key={`${account}:${item.listing_version_id}`} item={item} account={account} active={active} />}
         {item.listing_id && <details className="mt-4" onToggle={event=>{const open=event.currentTarget.open;setOpenSummaries(current=>({...current,[item.id]:open}));}}><summary className="cursor-pointer text-sm font-medium text-indigo-700">Review At a glance</summary>{openSummaries[item.id] && <SellerAtAGlance listingId={item.listing_id} slug={item.slug} active={active} revision={retry} workspace showSample={sampleFilesAvailable} />}</details>}
         <details className="mt-4" onToggle={event=>{const open=event.currentTarget.open;setOpenDocuments(current=>({...current,[item.id]:current[item.id] || open}));}}><summary className="cursor-pointer text-sm font-medium text-indigo-700">Manage documents</summary>{openDocuments[item.id] && <ListingDocumentsEditor listingId={item.listing_id}/>}</details>
         {sampleFilesAvailable && <SellerPreviewConsent listingId={item.listing_id} amendmentAvailable={sampleAmendmentsAvailable} />}

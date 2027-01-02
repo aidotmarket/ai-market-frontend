@@ -445,3 +445,30 @@ it.each([true, false])('uses the C3 native v6 review and approval shape for memb
     await expect(reviewSampleAmendment(draft, ai_preview, signal)).rejects.toThrow('Sample approval could not be verified');
   } finally { post.mockRestore(); }
 });
+
+it('binds the edition from the review to the approval without sending seller text again',async()=>{
+  vi.stubEnv('NEXT_PUBLIC_WORKSPACE_EDITIONS_ENABLED','true');
+  useAuthStore.setState({token:'native-session'});
+  const new_edition={edition_name:'1.1',whats_changed:'Added the spring files.'};
+  const named={...complete,draft_id:id(101),draft_version:3,listing_id:id(301),base_listing_version_id:id(401),
+    missing_fields:[],fields:{title:'Sales'},new_edition};
+  const receipt={id:id(201),review_hash:complete.review_hash,render_hash:complete.render_hash,
+    draft_version:3,source_version:1,sample_decision:'none'};
+  const signal=new AbortController().signal;
+  const post=vi.spyOn(nativeClient,'post').mockResolvedValue({data:receipt});
+  try {
+    client.get.mockResolvedValue({data:{...named,approval:receipt}});
+    const saved=await readListingReview(signal,named.draft_id);
+    expect(saved.approval).toMatchObject({new_edition,listing_id:named.listing_id,base_listing_version_id:named.base_listing_version_id});
+    expect(await approveListingReview(saved,id(99),signal)).toEqual(saved.approval);
+    expect(post.mock.calls[0][1]).not.toHaveProperty('new_edition');
+    for (const change of [{new_edition:null},{new_edition:{...new_edition,whats_changed:5}},
+      {listing_id:null},{base_listing_version_id:'wrong'},{draft_id:id(102)}]) {
+      client.get.mockResolvedValue({data:{...named,...change}});
+      await expect(readListingReview(signal,named.draft_id)).rejects.toThrow();
+    }
+  } finally {
+    post.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
