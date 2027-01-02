@@ -4,6 +4,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import EditListingPage from './page';
 import VectoraizImport from '@/components/seller-workspace/VectoraizImport';
 import {useAuthStore} from '@/store/auth';
+import {sessionCsrf} from '@/lib/session-csrf';
 import {VECTOR_ATTESTATION,VECTOR_NAMES} from '@/lib/vectoraizHandoff';
 import type {AuthorityReview} from '@/api/sellerWorkspace';
 const wire=vi.hoisted(()=>({get:vi.fn(),patch:vi.fn(),read:vi.fn(),write:vi.fn(),consume:vi.fn()}));
@@ -66,6 +67,7 @@ it('uses the legacy listing for provenance when only an authority version exists
   await renderEditor();
   expect(wire.get).toHaveBeenCalledWith('/seller/provenance', {
     params: { target_kind: 'legacy_listing', target_id: listing.id }, signal: expect.any(AbortSignal),
+    headers: { Authorization: 'Bearer token', 'X-CSRF-Token': sessionCsrf('token') },
   });
 });
 

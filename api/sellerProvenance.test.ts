@@ -1,5 +1,5 @@
-import { afterEach, expect, it, vi } from 'vitest';
-import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { api } from './client';
 import { useAuthStore } from '@/store/auth';
 import { sessionCsrf } from '@/lib/session-csrf';
@@ -7,7 +7,13 @@ import { ai, assisted, card, empty, receipt, target } from '@/tests/sellerProven
 import { assistProvenance, confirmProvenance, previewProvenance, readProvenance, saveProvenanceDraft, type Target } from './sellerProvenance';
 
 const auth = useAuthStore.getInitialState();
+const adapter = api.defaults.adapter;
+const headers = { Authorization: 'Bearer seller', 'X-CSRF-Token': sessionCsrf('seller') };
+beforeEach(() => {
+  useAuthStore.setState({ token: 'seller' });
+});
 afterEach(() => {
+  api.defaults.adapter = adapter;
   useAuthStore.setState(auth, true);
   vi.restoreAllMocks();
 });
@@ -20,7 +26,50 @@ it.each<[Target, string]>([
   const get = vi.spyOn(api, 'get').mockResolvedValue({ data: empty });
   const signal = new AbortController().signal;
   expect(await readProvenance(target, signal)).toEqual(empty);
-  expect(get).toHaveBeenCalledWith('/seller/provenance', { params: { target_kind: target.kind, target_id: id }, signal });
+  expect(get).toHaveBeenCalledWith('/seller/provenance', { params: { target_kind: target.kind, target_id: id }, signal, headers });
+});
+
+it('fails a read without a token before sending a request', async () => {
+  useAuthStore.setState({ token: null });
+  const get = vi.spyOn(api, 'get');
+  await expect(readProvenance(target, new AbortController().signal)).rejects.toThrow('FIRST_PARTY_SESSION_REQUIRED');
+  expect(get).not.toHaveBeenCalled();
+});
+
+function expireSession() {
+  const attempts: unknown[] = [];
+  useAuthStore.setState({ token: 'expired' });
+  vi.spyOn(axios, 'post').mockResolvedValue({ data: { access_token: 'fresh' } });
+  api.defaults.adapter = async config => {
+    attempts.push([config.headers.get('Authorization'), config.headers.get('X-CSRF-Token')]);
+    const response = { config, headers: {}, data: empty, status: 200, statusText: 'OK' };
+    if (attempts.length === 1) {
+      throw new AxiosError('Unauthorized', 'ERR_BAD_REQUEST', config, undefined, { ...response, status: 401 });
+    }
+    return response;
+  };
+  return attempts;
+}
+
+it('replays an expired read with the refreshed bearer and matching CSRF', async () => {
+  const attempts = expireSession();
+  expect(await readProvenance(target, new AbortController().signal)).toEqual(empty);
+  expect(attempts).toEqual([
+    ['Bearer expired', sessionCsrf('expired')],
+    ['Bearer fresh', sessionCsrf('fresh')],
+  ]);
+});
+
+it.each([
+  ['assist', () => assistProvenance(target, 'en', '', new AbortController().signal)],
+  ['draft', () => saveProvenanceDraft(card)],
+  ['preview', () => previewProvenance(card)],
+  ['confirm', () => confirmProvenance(card, receipt)],
+] as const)('refreshes the session without replaying %s after a 401', async (_, write) => {
+  const attempts = expireSession();
+  await expect(write()).rejects.toThrow('Unauthorized');
+  expect(useAuthStore.getState().token).toBe('fresh');
+  expect(attempts).toEqual([['Bearer expired', sessionCsrf('expired')]]);
 });
 
 it('treats only GET 404 as disabled', async () => {
@@ -73,7 +122,6 @@ it.each([
 
 it('sends only writable fields, preserves the preview binding and takes CSRF from the current token', async () => {
   const requests: InternalAxiosRequestConfig[] = [];
-  const adapter = api.defaults.adapter;
   api.defaults.adapter = async request => {
     requests.push(request);
     return { data: receipt, status: 200, statusText: 'OK', headers: {}, config: request };
@@ -84,19 +132,21 @@ it('sends only writable fields, preserves the preview binding and takes CSRF fro
   const preview = await previewProvenance(completed);
   useAuthStore.setState({ token: 'rotated' });
   await confirmProvenance(completed, preview);
-  api.defaults.adapter = adapter;
   expect(requests.map(request => request.url)).toEqual(['/seller/provenance/draft', '/seller/provenance/preview', '/seller/provenance/confirm']);
   expect(requests.map(request => JSON.parse(request.data))).toEqual([
     { ...card, privacy_and_consent: draft.privacy_and_consent },
     { ...card, derived_from_attestation_id: draft.draft_id },
     { ...card, derived_from_attestation_id: draft.draft_id, expected_card_sha256: receipt.expected_card_sha256, preview_token: receipt.preview_token },
   ]);
+  expect(requests[0].headers).toMatchObject(headers);
+  expect(requests[1].headers).toMatchObject(headers);
   expect(requests[2].headers.get('Authorization')).toBe('Bearer rotated');
   expect(requests[2].headers.get('X-CSRF-Token')).toBe(sessionCsrf('rotated'));
   expect(requests[2]).toMatchObject({ skipAuthReplay: true, refreshAuthWithoutReplay: true });
 });
 
 it('requires a first-party session to confirm', async () => {
+  useAuthStore.setState({ token: null });
   const post = vi.spyOn(api, 'post');
   await expect(confirmProvenance(card, receipt)).rejects.toThrow('FIRST_PARTY_SESSION_REQUIRED');
   expect(post).not.toHaveBeenCalled();
@@ -121,7 +171,7 @@ it('posts only the target, locale and optional source with an abort signal and n
   const signal = new AbortController().signal;
   expect(await assistProvenance(target, 'zh-CN', '数据说明', signal)).toEqual(assisted);
   await assistProvenance(target, 'en', '  ', signal);
-  const config = { signal, skipAuthReplay: true, refreshAuthWithoutReplay: true };
+  const config = { signal, skipAuthReplay: true, refreshAuthWithoutReplay: true, headers };
   expect(post).toHaveBeenNthCalledWith(1, '/seller/provenance/assist', { target, locale: 'zh-CN', source_text: '数据说明' }, config);
   expect(post).toHaveBeenNthCalledWith(2, '/seller/provenance/assist', { target, locale: 'en' }, config);
 });

@@ -71,6 +71,12 @@ const singleAttempt: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay' | 
   skipAuthReplay: true, refreshAuthWithoutReplay: true,
 };
 
+function sessionHeaders() {
+  const token = useAuthStore.getState().token;
+  if (!token) throw new Error('FIRST_PARTY_SESSION_REQUIRED');
+  return { Authorization: `Bearer ${token}`, 'X-CSRF-Token': sessionCsrf(token) };
+}
+
 export function targetId(target: Target) {
   switch (target.kind) {
     case 'workspace_draft': return target.draft_id;
@@ -128,7 +134,7 @@ function validState(data: SellerState, target: Target) {
 export async function readProvenance(target: Target, signal: AbortSignal) {
   try {
     const { data } = await api.get<SellerState>(path, {
-      params: { target_kind: target.kind, target_id: targetId(target) }, signal,
+      params: { target_kind: target.kind, target_id: targetId(target) }, signal, headers: sessionHeaders(),
     });
     if (!validState(data, target)) throw new Error('Invalid provenance state');
     return data;
@@ -156,7 +162,7 @@ export interface AssistedDraft {
 export async function assistProvenance(target: Target, locale: 'en' | 'zh-CN', source: string, signal: AbortSignal) {
   const { data } = await api.post<AssistedDraft>(path + '/assist', {
     target, locale, ...(source.trim() && { source_text: source }),
-  }, { ...singleAttempt, signal });
+  }, { ...singleAttempt, signal, headers: sessionHeaders() });
   if (!nonempty(data?.draft_id) ||
       !matchesProvenanceFields(draftSchema, data.draft) || !strings(data.missing_required_fields) ||
       !strings(data.warnings) || !matchesTarget(data.draft.target, target)) {
@@ -167,7 +173,7 @@ export async function assistProvenance(target: Target, locale: 'en' | 'zh-CN', s
 
 export async function saveProvenanceDraft(card: Draft) {
   const { data } = await api.post<{ draft_id: string; missing_required_fields: string[] }>(
-    path + '/draft', writeFields(card), singleAttempt,
+    path + '/draft', writeFields(card), { ...singleAttempt, headers: sessionHeaders() },
   );
   return data;
 }
@@ -177,7 +183,9 @@ function previewFields(card: Completed) {
 }
 
 export async function previewProvenance(card: Completed) {
-  const { data } = await api.post<Preview>(path + '/preview', previewFields(card), singleAttempt);
+  const { data } = await api.post<Preview>(path + '/preview', previewFields(card), {
+    ...singleAttempt, headers: sessionHeaders(),
+  });
   if (typeof data?.expected_card_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.expected_card_sha256) ||
     typeof data.preview_token !== 'string' || data.preview_token.length < 16 || data.preview_token.length > 256 ||
     (data.expires_at !== undefined && !Number.isFinite(Date.parse(data.expires_at))) ||
@@ -187,11 +195,9 @@ export async function previewProvenance(card: Completed) {
 }
 
 export async function confirmProvenance(card: Completed, preview: Preview) {
-  const token = useAuthStore.getState().token;
-  if (!token) throw new Error('FIRST_PARTY_SESSION_REQUIRED');
   const { expected_card_sha256, preview_token } = preview;
   await api.post(path + '/confirm', { ...previewFields(card), expected_card_sha256, preview_token }, {
-    ...singleAttempt, headers: { Authorization: `Bearer ${token}`, 'X-CSRF-Token': sessionCsrf(token) },
+    ...singleAttempt, headers: sessionHeaders(),
   });
 }
 

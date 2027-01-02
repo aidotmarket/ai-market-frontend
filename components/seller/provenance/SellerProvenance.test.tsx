@@ -23,6 +23,7 @@ vi.mock('@/api/sellerProvenance', async original => ({
 
 const auth = useAuthStore.getInitialState();
 beforeEach(() => {
+  useAuthStore.setState({ token: 'seller' });
   mocks.locale = 'en';
   mocks.read.mockResolvedValue(empty);
   mocks.assist.mockResolvedValue(assisted);
