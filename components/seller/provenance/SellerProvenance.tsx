@@ -9,7 +9,7 @@ import {
   type Completed, type Preview, type SellerState, type Target,
 } from '@/api/sellerProvenance';
 import { copy, safetyLabels, type TextKey } from './copy';
-import { acceptSuggestions, buildDraft, change, completedCard, fieldName, initialAnswers, problems, type Field } from './fields';
+import { acceptSuggestions, buildDraft, change, completedCard, families, fieldName, initialAnswers, problems, type Field } from './fields';
 import Form, { primary, secondary, useText } from './Form';
 import CardDetails from './CardDetails';
 
@@ -19,7 +19,7 @@ const mismatch = 'PROVENANCE_DRAFT_HASH_MISMATCH';
 const reviewRequired = 'ELIGIBILITY_AMBER_REVIEW_REQUIRED';
 const blocked = 'ELIGIBILITY_RED_ZONE_BLOCKED';
 const messages = [expired, mismatch, reviewRequired, blocked, 'CSRF_REQUIRED', 'ELIGIBILITY_STATE_UNAVAILABLE'] as const;
-const changedTargets = [changed, 'PROVENANCE_USE_LISTING_VERSION', 'PROVENANCE_VERSION_NOT_ACTIVE', 'INVALID_DERIVED_ATTESTATION_ID'];
+const changedTargets = ['PROVENANCE_USE_LISTING_VERSION', 'PROVENANCE_VERSION_NOT_ACTIVE', 'INVALID_DERIVED_ATTESTATION_ID'];
 const reasons = [
   'policy_deny', 'policy_review_rule', 'taxonomy_red', 'taxonomy_amber', 'region_not_proven',
   'high_value_self_attested_origin', 'export_domestic_only', 'ai_draft_unconfirmed',
@@ -112,11 +112,9 @@ function missingFields(names: string[] = []) {
 
 function validationMessage(code?: string): TextKey {
   switch (code) {
-    case 'PROVENANCE_SCHEMA_INVALID': return 'checkSchema';
     case 'INVALID_TARGET_KIND':
     case 'INVALID_TARGET_ID':
     case 'INVALID_TARGET_IDS': return 'checkTarget';
-    case 'INVALID_DERIVED_ATTESTATION_ID': return 'checkDraft';
     case 'INVALID_PRICE': return 'checkPrice';
     case 'INVALID_SOURCE_URL': return 'checkSource';
     case 'PROVENANCE_CONFIRM_REQUIRES_PREVIEW':
@@ -318,20 +316,28 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
       const { status, code, missing: names } = provenanceError(cause);
       if (status === 429) {
         setError('limit');
+      } else if ((status === 409 || status === 422) && code && changedTargets.includes(code)) {
+        setError('reloadListing');
+        setAnswersDirty(true);
+      } else if (status === 409 && code === changed) {
+        setError(changed);
+        setAnswersDirty(true);
       } else if (status === 422) {
-        const fields = missingFields(names);
+        const fields = missingFields(names).filter(field => action !== 'save' || answers[field]?.trim());
         const issues: ReturnType<typeof problems> = {};
         for (const field of fields) issues[field] = 'checkField';
-        if (code === 'INVALID_COLLECTION_WINDOW') issues.collection_window_end = 'dateError';
-        if (code === 'INVALID_SYNTHETIC_SHARE' && answers.human_synthetic_split === 'hybrid') {
+        if (code === 'PROVENANCE_SCHEMA_INVALID' && !names?.length && families(answers).some(name => /\.[a-z]+$/i.test(name))) {
+          issues.frontier_model_families = 'checkFamilies';
+        }
+        if (code === 'INVALID_COLLECTION_WINDOW' && (action !== 'save' || answers.collection_window_end)) {
+          issues.collection_window_end = 'dateError';
+        }
+        if (code === 'INVALID_SYNTHETIC_SHARE' && answers.human_synthetic_split === 'hybrid' && answers.synthetic_share_pct) {
           issues.synthetic_share_pct = 'shareError';
         }
         setErrors(issues);
         setMissing(fields);
         setError(Object.keys(issues).length ? 'invalid' : validationMessage(code));
-      } else if (status === 409 && code && changedTargets.includes(code)) {
-        setError(changed);
-        setAnswersDirty(true);
       } else if (status === 409 && code === 'PROVENANCE_LOCKED_LICENSE_REQUIRED') {
         setError(code);
       } else {
@@ -344,7 +350,7 @@ function Editor({ target, state, zh, onDirty, refresh, listingTitle, legalCountr
     }
   }
 
-  const renew = error === expired || error === mismatch || error === 'CSRF_REQUIRED';
+  const renew = error === changed || error === expired || error === mismatch || error === 'CSRF_REQUIRED';
   return <section aria-label={copy.title[0]} className="min-w-0 space-y-4 rounded-xl border border-gray-200 bg-white p-4 text-sm leading-6 text-gray-800 sm:p-6">
     <div ref={top} tabIndex={-1} className="space-y-2 outline-none">
       <h3 className="text-lg font-semibold text-gray-900">{t('title')}</h3>

@@ -106,7 +106,7 @@ export function change(answers: Answers, field: Field, value: string) {
   return next;
 }
 
-const families = (answers: Answers) => (answers.frontier_model_families ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+export const families = (answers: Answers) => (answers.frontier_model_families ?? '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
 const exclusions = (answers: Answers) => (answers.benchmark_exclusions ?? '').split('\n').map(s => s.trim()).filter(Boolean);
 
 export function problems(answers: Answers, draft = false) {

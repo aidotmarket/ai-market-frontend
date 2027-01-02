@@ -1,0 +1,61 @@
+{
+  "expected_card_sha256": "8e33ec0f0dc2f63accdb5b531317535cbf32cc15a220c5ac1ce692d019b27bb8",
+  "expires_at": "2027-01-02T12:15:00Z",
+  "preview_token": "fixture_preview_token_0123456789abcdef",
+  "public_card": {
+    "completeness_state": "complete",
+    "enterprise_procurement_ready": false,
+    "freshness_and_exposure": {
+      "benchmark_exclusions": [
+        "mmlu"
+      ],
+      "collection_window_end": "2026-12-01",
+      "collection_window_start": "2026-01-01",
+      "contamination_attestation": "disclosed_clean",
+      "edition_model": null,
+      "public_web_exposure": "never_public",
+      "refresh_cadence": "quarterly"
+    },
+    "model_weight_and_commercial_rights": {
+      "ai_rights_scope": "training_allowed",
+      "commercial_training_allowed": true,
+      "license_code": "aim-commercial-v1",
+      "license_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "license_version": "1.0",
+      "permanent_model_weights_retained": true
+    },
+    "platform_checked_facts": {
+      "disclaimer": "Platform checks verify technical integrity and locked license metadata only; not independent legal verification or insurance.",
+      "file_hashes": [],
+      "file_hashes_total": 0,
+      "license_signature_verified": false,
+      "schema_row_scan_status": "verified",
+      "storage_region_proven": false,
+      "verified_org_domain": null
+    },
+    "privacy_and_consent": {
+      "cross_border_eligibility": null,
+      "eligibility_disclaimer": "Eligibility status reflects automated/internal screening rules (including dual-use, price/rights, and policy checks) at time of evaluation, not legal clearance or insurance.",
+      "privacy_consent_status": "no_personal_data"
+    },
+    "schema_version": "ai_market.provenance_card.v1",
+    "seller_declaration": {
+      "attested_at": "2027-01-02T12:00:00Z",
+      "card_sha256": "8e33ec0f0dc2f63accdb5b531317535cbf32cc15a220c5ac1ce692d019b27bb8",
+      "rights_assurance_label": "Seller self-attested",
+      "rights_attestation_status": "self_attested",
+      "seller_notes": "Collected internally under QA controls.",
+      "status": "seller_confirmed"
+    },
+    "source_and_creation": {
+      "frontier_model_families": [
+        "gpt",
+        "claude"
+      ],
+      "frontier_model_mixing": "mixed",
+      "human_synthetic_split": "hybrid",
+      "origin_kind": "first_party",
+      "synthetic_share_pct": 25
+    }
+  }
+}

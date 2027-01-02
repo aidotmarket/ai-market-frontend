@@ -1,0 +1,105 @@
+{
+  "active_confirmed_card_id": "44444444-4444-4444-4444-444444444444",
+  "completeness_state": "complete",
+  "latest_ai_draft": {
+    "draft_id": "33333333-3333-3333-3333-333333333333",
+    "draft_model": "gemini-3.5-flash-lite",
+    "freshness_and_exposure": {
+      "benchmark_exclusions": [],
+      "collection_window_end": "2026-12-31",
+      "collection_window_start": "2026-01-01",
+      "contamination_attestation": "disclosed_clean",
+      "public_web_exposure": "never_public",
+      "refresh_cadence": "monthly"
+    },
+    "missing_required_fields": [
+      "privacy_and_consent.entity_jurisdiction",
+      "privacy_and_consent.export_attestation",
+      "privacy_and_consent.safety_declarations.public_road_driving_or_hd_maps",
+      "privacy_and_consent.safety_declarations.biometrics",
+      "privacy_and_consent.safety_declarations.genomics_or_clinical_health",
+      "privacy_and_consent.safety_declarations.scraped_platform_data",
+      "privacy_and_consent.safety_declarations.regulated_personal_data"
+    ],
+    "privacy_and_consent": {
+      "entity_jurisdiction": null,
+      "export_attestation": null,
+      "privacy_consent_status": "no_personal_data",
+      "safety_declarations": {
+        "biometrics": null,
+        "genomics_or_clinical_health": null,
+        "public_road_driving_or_hd_maps": null,
+        "regulated_personal_data": null,
+        "scraped_platform_data": null
+      }
+    },
+    "rights_attestation_status": "self_attested",
+    "rights_evidence_ref": null,
+    "schema_version": "ai_market.provenance_card.v1",
+    "seller_notes": "Collected directly by seller.",
+    "source_and_creation": {
+      "frontier_model_families": [],
+      "frontier_model_mixing": "none",
+      "human_synthetic_split": "human_only",
+      "origin_kind": "first_party",
+      "synthetic_share_pct": null
+    },
+    "target": {
+      "kind": "legacy_listing",
+      "listing_id": "22222222-2222-2222-2222-222222222222"
+    }
+  },
+  "latest_confirmed_card": {
+    "attested_at": "2027-01-02T12:00:00Z",
+    "card_sha256": "8e33ec0f0dc2f63accdb5b531317535cbf32cc15a220c5ac1ce692d019b27bb8",
+    "freshness_and_exposure": {
+      "benchmark_exclusions": [
+        "mmlu"
+      ],
+      "collection_window_end": "2026-12-01",
+      "collection_window_start": "2026-01-01",
+      "contamination_attestation": "disclosed_clean",
+      "public_web_exposure": "never_public",
+      "refresh_cadence": "quarterly"
+    },
+    "privacy_and_consent": {
+      "entity_jurisdiction": "US",
+      "export_attestation": "confirmed_export_lawful",
+      "privacy_consent_status": "no_personal_data",
+      "safety_declarations": {
+        "biometrics": false,
+        "genomics_or_clinical_health": false,
+        "public_road_driving_or_hd_maps": false,
+        "regulated_personal_data": false,
+        "scraped_platform_data": false
+      }
+    },
+    "rights_attestation_status": "self_attested",
+    "rights_evidence_ref": null,
+    "schema_version": "ai_market.provenance_card.v1",
+    "seller_notes": "Collected internally under QA controls.",
+    "source_and_creation": {
+      "frontier_model_families": [
+        "gpt",
+        "claude"
+      ],
+      "frontier_model_mixing": "mixed",
+      "human_synthetic_split": "hybrid",
+      "origin_kind": "first_party",
+      "synthetic_share_pct": 25
+    },
+    "target": {
+      "kind": "legacy_listing",
+      "listing_id": "22222222-2222-2222-2222-222222222222"
+    }
+  },
+  "missing_required_fields": [],
+  "pending_confirm_action_id": null,
+  "publication_requires_confirmation": false,
+  "review_status": "none",
+  "seller_visible_reason_codes": [],
+  "target": {
+    "kind": "legacy_listing",
+    "listing_id": "22222222-2222-2222-2222-222222222222"
+  }
+}

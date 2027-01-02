@@ -1,0 +1,23 @@
+{
+  "active_confirmed_card_id": null,
+  "completeness_state": "minimal_safety_only",
+  "latest_ai_draft": null,
+  "latest_confirmed_card": null,
+  "missing_required_fields": [
+    "privacy_and_consent.entity_jurisdiction",
+    "privacy_and_consent.export_attestation",
+    "privacy_and_consent.safety_declarations.public_road_driving_or_hd_maps",
+    "privacy_and_consent.safety_declarations.biometrics",
+    "privacy_and_consent.safety_declarations.genomics_or_clinical_health",
+    "privacy_and_consent.safety_declarations.scraped_platform_data",
+    "privacy_and_consent.safety_declarations.regulated_personal_data"
+  ],
+  "pending_confirm_action_id": null,
+  "publication_requires_confirmation": false,
+  "review_status": "none",
+  "seller_visible_reason_codes": [],
+  "target": {
+    "kind": "legacy_listing",
+    "listing_id": "22222222-2222-2222-2222-222222222222"
+  }
+}

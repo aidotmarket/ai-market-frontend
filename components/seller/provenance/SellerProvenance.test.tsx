@@ -5,6 +5,10 @@ import { AxiosError } from 'axios';
 import { api } from '@/api/client';
 import { useAuthStore } from '@/store/auth';
 import { fullCard } from '@/tests/provenanceFixture';
+import getEmpty from '@/tests/fixtures/provenance_contracts/get_empty.json';
+import getDraftOnly from '@/tests/fixtures/provenance_contracts/get_draft_only.json';
+import getConfirmed from '@/tests/fixtures/provenance_contracts/get_confirmed.json';
+import previewResponse from '@/tests/fixtures/provenance_contracts/preview_response.json';
 import { ai, assisted, card, empty, receipt, target } from '@/tests/sellerProvenanceFixture';
 import { safetyKeys, type SellerState } from '@/api/sellerProvenance';
 import { copy, type TextKey } from './copy';
@@ -68,6 +72,25 @@ async function preview() {
   click('preview');
   await screen.findByText(copy.publicView[0]);
 }
+
+it('accepts the backend provenance contracts from b31c579a67 and opens each seller form', async () => {
+  const { readProvenance, previewProvenance } = await vi.importActual<typeof import('@/api/sellerProvenance')>('@/api/sellerProvenance');
+  mocks.read.mockImplementation(readProvenance);
+  const get = vi.spyOn(api, 'get');
+  for (const data of [getEmpty, getDraftOnly, getConfirmed]) {
+    const listing = { kind: 'legacy_listing', listing_id: data.target.listing_id } as const;
+    expect(listing).toEqual(data.target);
+    get.mockResolvedValue({ data });
+    const view = render(<SellerProvenance target={listing} />);
+    await screen.findByText(copy.title[0]);
+    if (!data.latest_ai_draft) click('start');
+    expect(field('entity_jurisdiction')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+  }
+  vi.spyOn(api, 'post').mockResolvedValue({ data: previewResponse });
+  expect(await previewProvenance(card)).toEqual(previewResponse);
+});
 
 it('leaves no UI on 404 and only reads when the step is active', async () => {
   mocks.read.mockResolvedValue(null);
@@ -374,13 +397,15 @@ const refusals = [
   ['save', 429, 'PROVENANCE_DRAFT_QUOTA_EXCEEDED', 'limit'],
   ['preview', 429, 'PROVENANCE_PREVIEW_QUOTA_EXCEEDED', 'limit'],
   ['confirm', 429, 'other', 'limit'],
-  ['save', 409, 'PROVENANCE_USE_LISTING_VERSION', changedListing],
-  ['preview', 409, 'PROVENANCE_VERSION_NOT_ACTIVE', changedListing],
-  ['confirm', 409, 'INVALID_DERIVED_ATTESTATION_ID', changedListing],
+  ['save', 409, 'PROVENANCE_USE_LISTING_VERSION', 'reloadListing'],
+  ['preview', 409, 'PROVENANCE_VERSION_NOT_ACTIVE', 'reloadListing'],
+  ['confirm', 409, 'INVALID_DERIVED_ATTESTATION_ID', 'reloadListing'],
   ['confirm', 409, changedListing, changedListing],
-  ['save', 422, 'PROVENANCE_SCHEMA_INVALID', 'checkSchema'],
+  ['save', 422, 'PROVENANCE_SCHEMA_INVALID', 'checkAnswers'],
+  ['save', 422, 'PROVENANCE_USE_LISTING_VERSION', 'reloadListing'],
+  ['preview', 422, 'PROVENANCE_VERSION_NOT_ACTIVE', 'reloadListing'],
   ['preview', 422, 'INVALID_TARGET_IDS', 'checkTarget'],
-  ['preview', 422, 'INVALID_DERIVED_ATTESTATION_ID', 'checkDraft'],
+  ['preview', 422, 'INVALID_DERIVED_ATTESTATION_ID', 'reloadListing'],
   ['preview', 422, 'INVALID_PRICE', 'checkPrice'],
   ['preview', 422, 'INVALID_SOURCE_URL', 'checkSource'],
   ['confirm', 422, 'PROVENANCE_CONFIRM_REQUIRES_PREVIEW', 'checkPreview'],
@@ -410,6 +435,62 @@ it.each(refusals)('shows the bilingual %s refusal for %i %s and keeps typed text
   expect(notes().value).toBe('  My notes  ');
   expect(leave()).toBe(false);
   expect(screen.queryByRole('checkbox')).toBeNull();
+});
+
+it('renews a changed candidate and confirms with the original answers', async () => {
+  await start();
+  fill();
+  set('seller_notes', 'Preserve me');
+  await preview();
+  mocks.confirm.mockRejectedValueOnce(failure(409, changedListing));
+  fireEvent.click(screen.getByRole('checkbox'));
+  click('confirm');
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'The listing changed. Check the saved listing and your answers, then create a new preview.',
+  );
+  expect((field('seller_notes') as HTMLTextAreaElement).value).toBe('Preserve me');
+  const renewed = { ...receipt, preview_token: 'renewed-preview-token' };
+  mocks.preview.mockResolvedValueOnce(renewed);
+  fireEvent.click(screen.getByRole('button', { name: 'Create a new preview' }));
+  fireEvent.click(await screen.findByRole('checkbox'));
+  click('confirm');
+  await screen.findByText(copy.confirmed[0]);
+  expect(mocks.preview).toHaveBeenCalledTimes(2);
+  expect(mocks.preview.mock.calls[1][0]).toEqual(mocks.preview.mock.calls[0][0]);
+  expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({ seller_notes: 'Preserve me' }), renewed);
+});
+
+it.each([
+  ['gpt， mistral.ai', true],
+  ['gpt.4, mistral', false],
+] as const)('handles a schema refusal without paths for model families %s', async (value, address) => {
+  await start();
+  fill();
+  set('frontier_model_mixing', 'mixed');
+  set('frontier_model_families', value);
+  mocks.preview.mockRejectedValueOnce(failure(422, 'PROVENANCE_SCHEMA_INVALID'));
+  click('preview');
+  const alert = await screen.findByRole('alert');
+  expect(field('frontier_model_families').getAttribute('aria-invalid')).toBe(String(address));
+  if (address) {
+    expect(screen.getByText('Write model names without web addresses, for example mistral instead of mistral.ai.')).toBeTruthy();
+  } else {
+    expect(alert.textContent).toBe('Check your card answers and try again.');
+  }
+});
+
+it('marks only answered fields when a draft refusal lists all confirmation requirements', async () => {
+  await start();
+  set('rights_attestation_status', 'self_attested');
+  set('entity_jurisdiction', 'ES');
+  mocks.save.mockRejectedValueOnce(failure(422, 'PROVENANCE_SCHEMA_INVALID', getEmpty.missing_required_fields));
+  click('save');
+  const alert = await screen.findByRole('alert');
+  expect(field('entity_jurisdiction').getAttribute('aria-invalid')).toBe('true');
+  for (const key of [...safetyKeys, 'export_attestation'] as const) {
+    expect(group(key).queryByText(copy.checkField[0])).toBeNull();
+    expect(alert.textContent).not.toContain(copy[key][0]);
+  }
 });
 
 it('marks each backend privacy path on the right control after confirmation fails', async () => {
