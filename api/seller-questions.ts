@@ -106,11 +106,24 @@ export function getThread(row: Question, signal: AbortSignal) {
     const data = record(value);
     const messages = list(data.messages, message);
     if (new Set(messages.map(entry => entry.id)).size !== messages.length) invalid();
-    return { ...matchingSummary(data, row), messages };
+    const { reported = false } = data;
+    if (typeof reported !== 'boolean') return invalid();
+    return { ...matchingSummary(data, row), messages, reported };
   }, { seller: true });
 }
 
 export type Thread = Awaited<ReturnType<typeof getThread>>;
+
+export type ReportReason = 'spam' | 'misleading' | 'abusive' | 'other';
+
+export function reportThread(row: Question, reason: ReportReason, signal: AbortSignal) {
+  return request(threadPath(row) + '/report', signal, value => {
+    const data = record(value);
+    const reference = text(data.reference);
+    if (data.thread_id !== row.id || data.reported !== true || !/^T-\d{4}-\d{6,}$/.test(reference)) invalid();
+    return reference;
+  }, { seller: true, body: { reason } });
+}
 
 export function replyToThread(row: Question, body: string, key: string, signal: AbortSignal) {
   if (!body.trim() || [...body].length > 500 || !/^[A-Za-z0-9_-]{1,128}$/.test(key)) throw 'invalid';

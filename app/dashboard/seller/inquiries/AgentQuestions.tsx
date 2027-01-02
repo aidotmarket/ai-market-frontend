@@ -8,8 +8,8 @@ import {
   AgentSession, SignInAgain, button, card, field, formatDate, heading, inertText, plain, secondary, useSubmit,
 } from '@/components/agents/AgentSession';
 import {
-  blockAgent, closeThread, getPreference, getThread, getThreads, replyToThread, setPreference,
-  type Question, type Thread,
+  blockAgent, closeThread, getPreference, getThread, getThreads, replyToThread, reportThread, setPreference,
+  type Question, type ReportReason, type Thread,
 } from '@/api/seller-questions';
 import { agentSessionId, type SellerFailure } from '@/api/provisional-request';
 
@@ -30,6 +30,10 @@ const refusal = {
   reply: 'We couldn’t accept your reply. Check it for web addresses or contact details.',
   close: 'We couldn’t close this question. Please try again.',
   block: 'We couldn’t block this agent. Please contact support.',
+  report: 'We couldn’t report this question. Please try again.',
+};
+const reasons: Record<ReportReason, string> = {
+  spam: 'Spam', misleading: 'Misleading', abusive: 'Abusive', other: 'Something else',
 };
 const senders = { agent: 'AI agent', seller: 'You', system_facts: 'ai.market', unknown: 'Unknown sender' };
 const states = { pending: 'Awaiting your reply', answered: 'Replied', closed: 'Closed', blocked: 'Blocked' };
@@ -137,18 +141,22 @@ function ReadError({ failure, retry }: { failure: SellerFailure; retry: () => vo
   );
 }
 
-function Confirm({ label, children, onConfirm, disabled }: {
-  label: string; children: ReactNode; onConfirm: () => void; disabled: boolean;
+function Confirm({ label, children, onConfirm, disabled, choice, confirmLabel }: {
+  label: string; children: ReactNode; onConfirm: (reason?: ReportReason) => void; disabled: boolean;
+  choice?: string; confirmLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState<ReportReason>();
   const trigger = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const firstReason = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
-    if (open) cancel.current?.focus();
-  }, [open]);
+    if (open) (choice ? firstReason : cancel).current?.focus();
+  }, [open, choice]);
 
   function dismiss() {
     setOpen(false);
+    setReason(undefined);
     trigger.current?.focus();
   }
 
@@ -160,10 +168,21 @@ function Confirm({ label, children, onConfirm, disabled }: {
         onClick={() => open ? dismiss() : setOpen(true)}>{label}</button>
       {open && <div role="group" aria-label={label} className="space-y-3 rounded-lg bg-amber-50 p-3 text-gray-900">
         <p role="alert">{children}</p>
+        {choice && <fieldset className="space-y-1">
+          <legend className="font-semibold">{choice}</legend>
+          {Object.entries(reasons).map(([value, name], index) => (
+            <label key={value} className="flex min-h-11 items-center gap-2">
+              <input ref={index === 0 ? firstReason : undefined} type="radio" name="report-reason" value={value} className={focus}
+                onChange={() => setReason(value as ReportReason)} />
+              {name}
+            </label>
+          ))}
+        </fieldset>}
         <div className="flex flex-wrap gap-2">
           <button ref={cancel} className={secondary + ' ' + focus} onClick={dismiss}>Cancel</button>
-          <button className={button + ' ' + focus} disabled={disabled} onClick={() => { dismiss(); onConfirm(); }}>
-            Confirm {label.toLowerCase()}
+          <button className={button + ' ' + focus} disabled={disabled || (!!choice && !reason)}
+            onClick={() => { dismiss(); onConfirm(reason); }}>
+            {confirmLabel ?? 'Confirm ' + label.toLowerCase()}
           </button>
         </div>
       </div>}
@@ -370,6 +389,7 @@ function History({ row, restored, userId, memory, latest, blocked, signal, disab
   const [draft, setDraft] = useState(restored?.body ?? '');
   const attempt = useRef(restored?.attempt);
   const [delivered, setDelivered] = useState(false);
+  const [reference, setReference] = useState<string>();
   const [failure, setFailure] = useState<{ code: SellerFailure; action: keyof typeof refusal }>();
   const [tooLong, setTooLong] = useState(false);
   const title = useRef<HTMLHeadingElement>(null);
@@ -398,7 +418,7 @@ function History({ row, restored, userId, memory, latest, blocked, signal, disab
     }
   }, [thread.value, draft]);
 
-  async function act(action: keyof typeof refusal) {
+  async function act(action: keyof typeof refusal, reason?: ReportReason) {
     if (!thread.value) return;
     const credential = useAuthStore.getState().token;
     setFailure(undefined);
@@ -415,6 +435,13 @@ function History({ row, restored, userId, memory, latest, blocked, signal, disab
           thread.reload();
           return;
         }
+      } else if (action === 'report') {
+        if (!reason) return;
+        const result = await reportThread(row, reason, signal);
+        if (signal.aborted) return;
+        setReference(result);
+        title.current?.focus();
+        return;
       } else if (action === 'close') {
         await closeThread(row, signal);
       } else {
@@ -493,6 +520,13 @@ function History({ row, restored, userId, memory, latest, blocked, signal, disab
               <Confirm label="Block agent" disabled={disabled} onConfirm={() => void submit(() => act('block'))}>
                 This agent won’t be able to ask you anything again. Questions from this agent waiting for your reply will be blocked.
                 Answered questions stay as they are. You can’t unblock this agent here.
+              </Confirm>}
+            {reference || thread.value.reported
+              ? <p role="status">{reference ? 'Reported to ai.market. Reference ' + reference : 'You reported this question.'}</p>
+              : <Confirm label="Report question" disabled={disabled} confirmLabel="Send report"
+                choice="Why are you reporting this question?" onConfirm={reason => void submit(() => act('report', reason))}>
+                We send the kind of question and your reason to ai.market support. The agent isn’t told.
+                Reporting doesn’t close the question or block the agent.
               </Confirm>}
           </div>
         </>}
